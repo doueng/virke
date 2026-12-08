@@ -16,7 +16,8 @@ pub fn build(b: *std.Build) void {
     // Static musl, as snabb, Tern and roder ship: the tests run anywhere,
     // in a Guix build container too.
     const target = b.standardTargetOptions(.{ .default_target = .{ .abi = .musl } });
-    const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .safe });
+    // A plain -Doptimize, so a consumer's b.dependency passes its own.
+    const optimize = b.standardOptimizeOption(.{});
 
     // A module joins only when two or more projects use it.
     const modules = [_]struct { name: []const u8, root: []const u8 }{

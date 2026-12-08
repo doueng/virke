@@ -13,5 +13,5 @@ zig fmt --check build.zig src test
 echo '== tests (Debug)'
 zig build test --summary new
 echo '== tests (ReleaseSafe)'
-zig build test --release --summary new
+zig build test -Doptimize=ReleaseSafe --summary new
 echo 'all checks pass'
