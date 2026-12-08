@@ -11,6 +11,13 @@ or more projects use it.
 |---|---|---|
 | `sys` | The `std.posix` wrappers Zig 0.16 removed (errno to named errors, EINTR retried), clocks, sleep, a process-wide `Io`, `Mutex` and `Condition` | snabb, Tern, segel, skal |
 
+`virke-guard` (tools/guard.zig) fails a project that reaches into another
+project's source: a build.zig.zon `.path` dependency (except ones a
+project still allows while it moves to pinned packages), a `file://` URL,
+an `@import` or `@embedFile` outside the project, a build.zig string naming
+another checkout (`../x`, `.../projects/...`), or a file that repeats most of
+a virke module.
+
 ## Using it
 
 Pin a commit:
@@ -21,6 +28,7 @@ then in build.zig:
 
     const virke = b.dependency("virke", .{ .target = target, .optimize = optimize });
     mod.addImport("sys", virke.module("sys"));
+    test_step.dependOn(@import("virke").guard(b, virke, &.{}));
 
 In Guix, build the package from `guix.scm` (or a `git-fetch` origin at the
 same commit) and put it in the consumer's `native-inputs`. zig-build-system

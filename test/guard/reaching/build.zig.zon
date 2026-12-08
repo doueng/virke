@@ -1,0 +1,8 @@
+.{
+    .name = .reaching,
+    .version = "0.0.0",
+    .dependencies = .{
+        .other = .{ .path = "../other" },
+        .local = .{ .url = "file:///home/x/other.tar.gz", .hash = "x" },
+    },
+}

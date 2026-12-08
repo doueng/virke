@@ -1,0 +1,8 @@
+.{
+    .name = .clean,
+    .version = "0.0.0",
+    .dependencies = .{
+        .virke = .{ .url = "git+https://github.com/doueng/virke#0", .hash = "x" },
+        .allowed = .{ .path = "deps/allowed" },
+    },
+}
