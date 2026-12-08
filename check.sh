@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# virke's checks: formatting, then every module's tests in Debug and in
+# ReleaseSafe (the mode the Guix builds use), with and without libc.
+# Zig 0.17.1: ZIG=path, else through guix shell with guix.scm's zig, else zig.
+set -euo pipefail
+cd "$(dirname "$0")"
+if [ -n "${ZIG:-}" ]; then zig() { "$ZIG" "$@"; }
+elif command -v guix >/dev/null; then
+  zig() { guix shell -e '(load "zig.scm")' -- zig "$@"; }
+fi
+echo '== fmt'
+zig fmt --check build.zig src test
+echo '== tests (Debug)'
+zig build test --summary new
+echo '== tests (ReleaseSafe)'
+zig build test --release --summary new
+echo 'all checks pass'
