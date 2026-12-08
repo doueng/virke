@@ -18,7 +18,7 @@
 
 (package
   (name "virke")
-  (version "0.1.0")
+  (version "0.2.0")
   (source (local-file %source-dir "virke-checkout" #:recursive? #t #:select? source-file?))
   (build-system zig-build-system)
   (arguments
