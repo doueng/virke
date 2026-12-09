@@ -14,4 +14,7 @@ echo '== tests (Debug)'
 zig build test --summary new
 echo '== tests (ReleaseSafe)'
 zig build test -Doptimize=ReleaseSafe --summary new
+echo '== benchmarks (test/bench_demo.zig): allocations, then the perf gate'
+zig build check-allocations
+zig build perf -- --no-record
 echo 'all checks pass'

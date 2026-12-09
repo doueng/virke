@@ -4,6 +4,11 @@ const std = @import("std");
 // skal, roder). One package, one module per body of code:
 //
 //   sys    the std.posix wrappers Zig 0.16 removed, clocks, sleep and Io
+//   alloc  an allocator wrapper: counts, live and peak bytes, sizes, a
+//          budget, and a freeze that fails or panics on any allocation
+//   perf   hardware counters on the P-core's PMU, and pinning to a P-core
+//   bench  microbenchmarks against a stored baseline (benchSteps below)
+//   trace  Tracy zones and frames, empty unless -Dtracy=true
 //
 // and virke-guard, which fails a project that reaches into another
 // project's source (tools/guard.zig). A consumer adds virke to build.zig.zon
@@ -15,6 +20,10 @@ const std = @import("std");
 //   test_step.dependOn(@import("virke").guard(b, virke, &.{}));
 //
 //   zig build test     every module's tests, with and without libc, and the guard's
+//
+// A project with benchmarks adds the standard steps (bench, perf,
+// check-allocations, profile) with benchSteps, and honours -Dprofile with
+// profileOption; both are below.
 pub fn build(b: *std.Build) void {
     // Static musl, as snabb, Tern and roder ship: the tests run anywhere,
     // in a Guix build container too.
@@ -22,37 +31,61 @@ pub fn build(b: *std.Build) void {
     // A plain -Doptimize, so a consumer's b.dependency passes its own.
     const optimize = b.standardOptimizeOption(.{});
 
+    // Tracy, for the trace module: off unless the consumer passes .tracy = true,
+    // and then ztracy is fetched (a lazy dependency) and linked.
+    const tracy = b.option(bool, "tracy", "Tracy zones in the trace module (default false)") orelse false;
+    const trace_options = b.addOptions();
+    trace_options.addOption(bool, "tracy", tracy);
+
     // A module joins only when two or more projects use it.
-    const modules = [_]struct { name: []const u8, root: []const u8 }{
+    const modules = [_]struct { name: []const u8, root: []const u8, deps: []const []const u8 = &.{} }{
         .{ .name = "sys", .root = "src/sys.zig" },
+        .{ .name = "alloc", .root = "src/alloc.zig" },
+        .{ .name = "perf", .root = "src/perf.zig" },
+        .{ .name = "bench", .root = "src/bench.zig", .deps = &.{ "alloc", "perf" } },
+        .{ .name = "trace", .root = "src/trace.zig" },
     };
 
     const test_step = b.step("test", "every module's tests and the guard's");
     for (modules) |m| {
-        _ = b.addModule(m.name, .{
+        const mod = b.addModule(m.name, .{
             .root_source_file = b.path(m.root),
             .target = target,
             .optimize = optimize,
         });
+        for (m.deps) |d| mod.addImport(d, b.modules.get(d).?);
+        if (std.mem.eql(u8, m.name, "trace")) {
+            mod.addOptions("virke_trace_options", trace_options);
+            if (tracy) if (b.lazyDependency("ztracy", .{ .target = target, .optimize = optimize, .enable_ztracy = true })) |zt| {
+                mod.addImport("ztracy", zt.module("root"));
+                mod.linkLibrary(zt.artifact("tracy"));
+            };
+        }
         // Each module's tests, as a consumer links it: with libc (segel,
-        // tern, snabb) and without (a static musl tool like roder).
+        // tern, snabb) and without (a static musl tool like roder). Tracy
+        // needs libc and C++, so its tests link libc only.
         for ([_]bool{ true, false }) |libc| {
+            if (tracy and !libc and std.mem.eql(u8, m.name, "trace")) continue;
             const t = b.addTest(.{ .root_module = b.createModule(.{
                 .root_source_file = b.path(b.fmt("test/{s}_test.zig", .{m.name})),
                 .target = target,
                 .optimize = optimize,
                 .link_libc = libc,
-                .imports = &.{.{ .name = m.name, .module = b.createModule(.{
-                    .root_source_file = b.path(m.root),
-                    .target = target,
-                    .optimize = optimize,
-                    .link_libc = libc,
-                }) }},
+                .imports = &.{.{ .name = m.name, .module = mod }},
             }) });
             t.linkage = .static;
             test_step.dependOn(&b.addRunArtifact(t).step);
         }
     }
+
+    // The harness on itself: test/bench_demo.zig through benchSteps, as a
+    // project would wire it, so `zig build bench` here shows the output.
+    benchStepsWith(b, .{
+        .src = b.path("src"),
+        .project = "virke",
+        .root_source_file = b.path("test/bench_demo.zig"),
+        .target = target,
+    });
 
     // The guard runs on the build machine, whatever the consumer targets.
     const guard_mod = b.createModule(.{
@@ -97,4 +130,158 @@ pub fn guard(b: *std.Build, virke: *std.Build.Dependency, allow_paths: []const [
     // Its input is the whole tree, so it runs every time; it takes milliseconds.
     run.has_side_effects = true;
     return &run.step;
+}
+
+/// What the bench executable and a -Dprofile build add to a release build:
+/// symbols and frame pointers, so perf, samply and Tracy unwind whole call
+/// stacks. The optimize mode stays the one the project ships.
+pub const Profile = struct {
+    strip: bool = false,
+    omit_frame_pointer: bool = false,
+};
+pub const profile: Profile = .{};
+
+/// -Dprofile=true: a project builds its binaries as `profile` says, to
+/// profile the whole program (zig build -Dprofile --release=safe, then
+/// perf record or samply on it). Null without it. Declare it once, in the
+/// project's build function.
+pub fn profileOption(b: *std.Build) ?Profile {
+    const on = b.option(bool, "profile", "keep symbols and frame pointers, for perf, samply and Tracy") orelse false;
+    return if (on) profile else null;
+}
+
+pub const BenchOptions = struct {
+    /// Names the results directory, $XDG_STATE_HOME/virke/bench/<project>.
+    project: []const u8,
+    /// bench/main.zig: `pub fn main(init: std.process.Init) !u8` that runs
+    /// virke's bench.Harness.
+    root_source_file: std.Build.LazyPath,
+    target: std.Build.ResolvedTarget,
+    /// The mode the project ships, which the benchmarks measure.
+    optimize: std.builtin.OptimizeMode = .ReleaseFast,
+    /// The project modules the benchmarks import, created in `optimize`
+    /// with `profile`'s strip and omit_frame_pointer.
+    imports: []const std.Build.Module.Import = &.{},
+    link_libc: ?bool = null,
+    /// The baseline, from the project root.
+    baseline: []const u8 = "bench/baseline.json",
+    /// Binaries whose size bench records as metric size/<name>, so the
+    /// perf gate catches a binary that grew.
+    sizes: []const Size = &.{},
+
+    pub const Size = struct { name: []const u8, artifact: *std.Build.Step.Compile };
+};
+
+/// The standard performance steps, around the project's bench/main.zig:
+///
+///   zig build bench               run every case, compare with the baseline, report
+///   zig build perf                the same, exit 1 on a regression (check.sh)
+///   zig build check-allocations   exit 1 when a case allocates past its max_allocs
+///   zig build profile             perf record the cases; zig-out/profile/report.txt
+///                                 and perf.script (Firefox Profiler)
+///
+/// Arguments after -- go to the harness: --filter S, --long, --save-baseline.
+pub fn benchSteps(b: *std.Build, virke: *std.Build.Dependency, o: BenchOptions) void {
+    benchStepsWith(b, .{
+        .src = virke.path("src"),
+        .project = o.project,
+        .root_source_file = o.root_source_file,
+        .target = o.target,
+        .optimize = o.optimize,
+        .imports = o.imports,
+        .link_libc = o.link_libc,
+        .baseline = o.baseline,
+        .sizes = o.sizes,
+    });
+}
+
+const BenchWith = struct {
+    /// virke's src, to build the harness in the bench's own mode.
+    src: std.Build.LazyPath,
+    project: []const u8,
+    root_source_file: std.Build.LazyPath,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode = .ReleaseFast,
+    imports: []const std.Build.Module.Import = &.{},
+    link_libc: ?bool = null,
+    baseline: []const u8 = "bench/baseline.json",
+    sizes: []const BenchOptions.Size = &.{},
+};
+
+fn benchStepsWith(b: *std.Build, o: BenchWith) void {
+    // The harness's timing loop and the tracking allocator are compiled in
+    // the bench's mode too, not the project's (Debug would time the loop).
+    const opts: std.Build.Module.CreateOptions = .{
+        .target = o.target,
+        .optimize = o.optimize,
+        .strip = profile.strip,
+        .omit_frame_pointer = profile.omit_frame_pointer,
+        .link_libc = o.link_libc,
+    };
+    var mo = opts;
+    mo.root_source_file = o.src.path(b, "alloc.zig");
+    const alloc_mod = b.createModule(mo);
+    mo.root_source_file = o.src.path(b, "perf.zig");
+    const perf_mod = b.createModule(mo);
+    mo.root_source_file = o.src.path(b, "bench.zig");
+    const bench_mod = b.createModule(mo);
+    bench_mod.addImport("alloc", alloc_mod);
+    bench_mod.addImport("perf", perf_mod);
+    mo.root_source_file = o.root_source_file;
+    const mod = b.createModule(mo);
+    mod.addImport("bench", bench_mod);
+    mod.addImport("alloc", alloc_mod);
+    mod.addImport("perf", perf_mod);
+    for (o.imports) |i| mod.addImport(i.name, i.module);
+    const exe = b.addExecutable(.{ .name = b.fmt("{s}-bench", .{o.project}), .root_module = mod });
+    // Relative to the project root, the runs' working directory: the
+    // baseline need not exist yet (--save-baseline writes it).
+    const baseline = o.baseline;
+
+    const Step = struct { name: []const u8, desc: []const u8, flags: []const []const u8, sizes: bool };
+    for ([_]Step{
+        .{ .name = "bench", .desc = "run the benchmarks and compare with bench/baseline.json (-- --filter S --long --save-baseline)", .flags = &.{}, .sizes = true },
+        .{ .name = "perf", .desc = "the benchmarks as a gate: exit 1 on a regression against bench/baseline.json (-- --long)", .flags = &.{"--check"}, .sizes = true },
+        .{ .name = "check-allocations", .desc = "exit 1 when a benchmark allocates past its max_allocs", .flags = &.{"--allocations"}, .sizes = false },
+    }) |s| {
+        const run = b.addRunArtifact(exe);
+        run.setName(b.fmt("{s}-{s}", .{ o.project, s.name }));
+        run.addArgs(&.{ "--project", o.project, "--baseline", baseline });
+        run.addArgs(s.flags);
+        if (s.sizes) for (o.sizes) |sz| {
+            run.addArg("--size");
+            run.addPrefixedArtifactArg(b.fmt("{s}=", .{sz.name}), sz.artifact);
+        };
+        run.addPassthruArgs();
+        run.setCwd(b.path("."));
+        run.has_side_effects = true;
+        run.stdio = .inherit;
+        b.step(s.name, s.desc).dependOn(&run.step);
+    }
+
+    // profile: perf record over a --long run, then a report of the hot
+    // symbols and perf script's text, which profiler.firefox.com opens.
+    const out = "zig-out/profile";
+    const rec = b.addSystemCommand(&.{
+        "sh", "-c",
+        \\set -e
+        \\out=$1; exe=$2; shift 2
+        \\mkdir -p "$out"
+        \\# A hybrid machine samples only on a named PMU, and paranoid 2 only user callchains.
+        \\ev=$("$exe" --pmu-event 2>&1)
+        \\perf record -q -e "$ev" -F 4000 --call-graph fp --user-callchains -o "$out/perf.data" -- "$exe" --long --no-record "$@"
+        \\perf report -i "$out/perf.data" --stdio --no-children -g none --percent-limit 0.5 --sort dso,symbol 2>/dev/null > "$out/report.txt"
+        \\perf script -i "$out/perf.data" 2>/dev/null > "$out/perf.script"
+        \\echo "profile: $out/report.txt (hot symbols), $out/perf.script (profiler.firefox.com), $out/perf.data (perf report)"
+        \\grep -v '^#' "$out/report.txt" | grep -v '^$' | head -25
+        ,
+        "_",  out,
+    });
+    rec.addArtifactArg(exe);
+    rec.addArgs(&.{ "--project", o.project });
+    rec.addPassthruArgs();
+    rec.setCwd(b.path("."));
+    rec.has_side_effects = true;
+    rec.stdio = .inherit;
+    b.step("profile", "perf record the benchmarks: zig-out/profile/report.txt and perf.script (-- --filter S)").dependOn(&rec.step);
 }
