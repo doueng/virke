@@ -4,6 +4,9 @@
 # Zig 0.17.1: ZIG=path, else through guix shell with guix.scm's zig, else zig.
 set -euo pipefail
 cd "$(dirname "$0")"
+echo '== snabb only (snabb-only: no Python, no bb)'
+# snabb-only comes from ~/guix (desktop/bin); elsewhere this step is skipped.
+if command -v snabb-only >/dev/null; then snabb-only; else echo 'SKIPPED: no snabb-only on PATH'; fi
 if [ -n "${ZIG:-}" ]; then zig() { "$ZIG" "$@"; }
 elif command -v guix >/dev/null; then
   zig() { guix shell -e '(load "zig.scm")' -- zig "$@"; }
