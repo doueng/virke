@@ -58,8 +58,11 @@ test "sleep waits at least as long as asked, on the monotonic clock" {
     try std.testing.expect(sys.milliTimestamp() > 1_700_000_000_000);
 }
 
-test "getenv reads the C environment" {
-    if (!builtin.link_libc) return error.SkipZigTest;
+test "getenv and realpathZ work with and without libc" {
     try std.testing.expect(sys.getenv("PATH") != null);
     try std.testing.expect(sys.getenv("VIRKE_SURELY_UNSET_VARIABLE") == null);
+    try std.testing.expect(sys.environ().len > 0);
+    var out: [sys.max_path_bytes]u8 = undefined;
+    const resolved = try sys.realpathZ("/tmp/.", &out);
+    try std.testing.expectEqualStrings("/tmp", resolved);
 }

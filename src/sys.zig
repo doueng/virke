@@ -147,21 +147,73 @@ pub fn exit(status: u8) noreturn {
     linux.exit_group(status);
 }
 
-/// The variable's value, from the C environment (libc keeps it).
-pub fn getenv(key: []const u8) ?[:0]const u8 {
-    if (!@import("builtin").link_libc) @compileError("sys.getenv needs libc");
-    var buf: [256]u8 = undefined;
-    if (key.len >= buf.len) return null;
-    @memcpy(buf[0..key.len], key);
-    buf[key.len] = 0;
-    const v = std.c.getenv(buf[0..key.len :0]) orelse return null;
-    return std.mem.sliceTo(v, 0);
+var proc_env_buf: [65536]u8 = undefined;
+var proc_env_len: usize = 0;
+var proc_env_ptrs: [1024][*:0]u8 = undefined;
+var proc_env_count: usize = 0;
+var proc_env_loaded: bool = false;
+
+fn loadProcEnviron() void {
+    if (proc_env_loaded) return;
+    proc_env_loaded = true;
+    const fd_rc = linux.open("/proc/self/environ", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return;
+    const fd: fd_t = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total + 1 < proc_env_buf.len) {
+        const n_rc = linux.read(fd, proc_env_buf[total..].ptr, proc_env_buf.len - 1 - total);
+        switch (linux.errno(n_rc)) {
+            .SUCCESS => {
+                if (n_rc == 0) break;
+                total += n_rc;
+            },
+            .INTR => continue,
+            else => break,
+        }
+    }
+    proc_env_buf[total] = 0;
+    proc_env_len = total;
+    var i: usize = 0;
+    var count: usize = 0;
+    while (i < total and count < proc_env_ptrs.len) {
+        if (proc_env_buf[i] != 0) {
+            proc_env_ptrs[count] = @ptrCast(&proc_env_buf[i]);
+            count += 1;
+            while (i < total and proc_env_buf[i] != 0) : (i += 1) {}
+        }
+        i += 1;
+    }
+    proc_env_count = count;
 }
 
-/// The C environment, NAME=VALUE entries (std.os.environ in 0.15).
+/// The variable's value, from libc when linked or /proc/self/environ when libc-free.
+pub fn getenv(key: []const u8) ?[:0]const u8 {
+    if (@import("builtin").link_libc) {
+        var buf: [256]u8 = undefined;
+        if (key.len >= buf.len) return null;
+        @memcpy(buf[0..key.len], key);
+        buf[key.len] = 0;
+        const v = std.c.getenv(buf[0..key.len :0]) orelse return null;
+        return std.mem.sliceTo(v, 0);
+    }
+    loadProcEnviron();
+    for (proc_env_ptrs[0..proc_env_count]) |entry_ptr| {
+        const entry = std.mem.sliceTo(entry_ptr, 0);
+        if (entry.len > key.len and entry[key.len] == '=' and std.mem.eql(u8, entry[0..key.len], key)) {
+            return entry[key.len + 1 ..];
+        }
+    }
+    return null;
+}
+
+/// The process environment, NAME=VALUE entries (std.os.environ in 0.15).
 pub fn environ() [][*:0]u8 {
-    if (!@import("builtin").link_libc) @compileError("sys.environ needs libc");
-    return @ptrCast(std.mem.span(std.c.environ));
+    if (@import("builtin").link_libc) {
+        return @ptrCast(std.mem.span(std.c.environ));
+    }
+    loadProcEnviron();
+    return proc_env_ptrs[0..proc_env_count];
 }
 
 pub fn write(fd: fd_t, bytes: []const u8) Error!usize {
@@ -364,9 +416,17 @@ pub fn getcwd(out: []u8) Error![]u8 {
 }
 
 pub fn realpathZ(path: [*:0]const u8, out: *[max_path_bytes]u8) Error![]u8 {
-    if (!@import("builtin").link_libc) @compileError("sys.realpathZ needs libc");
-    const r = std.c.realpath(path, out) orelse return fail(@fromBackingInt(@intCast(std.c._errno().*)));
-    return std.mem.sliceTo(r, 0);
+    if (@import("builtin").link_libc) {
+        const r = std.c.realpath(path, out) orelse return fail(@fromBackingInt(@intCast(std.c._errno().*)));
+        return std.mem.sliceTo(r, 0);
+    }
+    const fd = try openZ(path, .{ .PATH = true, .CLOEXEC = true }, 0);
+    defer close(fd);
+    var proc_buf: [64]u8 = undefined;
+    const proc_path = std.fmt.bufPrintSentinel(&proc_buf, "/proc/self/fd/{d}", .{fd}, 0) catch return error.NameTooLong;
+    const res = try readlinkZ(proc_path, out[0 .. max_path_bytes - 1]);
+    out[res.len] = 0;
+    return out[0..res.len];
 }
 
 pub fn mprotect(memory: []align(std.heap.page_size_min) u8, protection: posix.PROT) Error!void {
