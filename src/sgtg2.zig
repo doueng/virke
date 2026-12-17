@@ -877,13 +877,49 @@ pub fn sendMsgWithFds(sock_fd: i32, hdr: MsgHeader, payload: []const u8, fds: []
     }
 }
 
+fn waitFdReady(sock_fd: i32, events: i16, timeout_ms: i32) bool {
+    var pfd = [1]linux.pollfd{.{ .fd = sock_fd, .events = events, .revents = 0 }};
+    while (true) {
+        const rc = linux.poll(&pfd, 1, timeout_ms);
+        if (isErr(rc)) {
+            if (errnoOf(rc) == .INTR) continue;
+            return false;
+        }
+        return rc > 0 and (pfd[0].revents & (events | linux.POLL.HUP | linux.POLL.ERR)) != 0;
+    }
+}
+
+fn recvExact(sock_fd: i32, out: []u8) SyscallError!void {
+    var got: usize = 0;
+    while (got < out.len) {
+        const rrc = linux.recvfrom(sock_fd, out[got..].ptr, out.len - got, 0, null, null);
+        if (isErr(rrc)) {
+            const e = errnoOf(rrc);
+            if (e == .INTR) continue;
+            if (e == .AGAIN) {
+                if (!waitFdReady(sock_fd, linux.POLL.IN, 2000)) return error.RecvMsgFailed;
+                continue;
+            }
+            return error.RecvMsgFailed;
+        }
+        if (rrc == 0) return error.Eof;
+        got += rrc;
+    }
+}
+
 pub const RecvMsgResult = struct {
     hdr: MsgHeader,
     payload_len: usize,
     fd_count: usize,
 };
 
-pub fn recvMsgWithFds(sock_fd: i32, payload_buf: []u8, fds_out: *[MAX_CTRL_FDS]i32) SyscallError!RecvMsgResult {
+pub const RecvMsgAllocResult = struct {
+    hdr: MsgHeader,
+    payload: []u8,
+    fd_count: usize,
+};
+
+fn recvHeaderAndFds(sock_fd: i32, fds_out: *[MAX_CTRL_FDS]i32) SyscallError!struct { hdr: MsgHeader, fd_count: usize } {
     var hdr: MsgHeader = undefined;
     var iov = [1]std.posix.iovec{
         .{ .base = std.mem.asBytes(&hdr).ptr, .len = @sizeOf(MsgHeader) },
@@ -905,17 +941,6 @@ pub fn recvMsgWithFds(sock_fd: i32, payload_buf: []u8, fds_out: *[MAX_CTRL_FDS]i
         return error.RecvMsgFailed;
     }
     if (rc == 0) return error.Eof;
-
-    var got: usize = rc;
-    while (got < @sizeOf(MsgHeader)) {
-        const rrc = linux.recvfrom(sock_fd, std.mem.asBytes(&hdr)[got..].ptr, @sizeOf(MsgHeader) - got, 0, null, null);
-        if (isErr(rrc)) {
-            if (errnoOf(rrc) == .INTR) continue;
-            return error.RecvMsgFailed;
-        }
-        if (rrc == 0) return error.Eof;
-        got += rrc;
-    }
 
     var fd_count: usize = 0;
     if (msg.controllen >= @sizeOf(CmsgHdr)) {
@@ -943,33 +968,76 @@ pub fn recvMsgWithFds(sock_fd: i32, payload_buf: []u8, fds_out: *[MAX_CTRL_FDS]i
         }
     }
 
+    if (rc < @sizeOf(MsgHeader)) {
+        recvExact(sock_fd, std.mem.asBytes(&hdr)[rc..]) catch |err| {
+            for (0..fd_count) |k| _ = linux.close(fds_out[k]);
+            return err;
+        };
+    }
+
     if (hdr.magic != MSG_MAGIC) {
         for (0..fd_count) |k| _ = linux.close(fds_out[k]);
         return error.InvalidMagic;
     }
+
+    return .{ .hdr = hdr, .fd_count = fd_count };
+}
+
+pub fn recvMsgWithFds(sock_fd: i32, payload_buf: []u8, fds_out: *[MAX_CTRL_FDS]i32) SyscallError!RecvMsgResult {
+    const head = try recvHeaderAndFds(sock_fd, fds_out);
+    const hdr = head.hdr;
+    const fd_count = head.fd_count;
+
     if (hdr.payload_len > MAX_MSG_PAYLOAD or hdr.payload_len > payload_buf.len) {
         for (0..fd_count) |k| _ = linux.close(fds_out[k]);
         return error.PayloadTooLarge;
     }
 
-    var pgot: usize = 0;
-    while (pgot < hdr.payload_len) {
-        const rrc = linux.recvfrom(sock_fd, payload_buf[pgot..].ptr, hdr.payload_len - pgot, 0, null, null);
-        if (isErr(rrc)) {
-            if (errnoOf(rrc) == .INTR) continue;
-            for (0..fd_count) |k| _ = linux.close(fds_out[k]);
-            return error.RecvMsgFailed;
-        }
-        if (rrc == 0) {
-            for (0..fd_count) |k| _ = linux.close(fds_out[k]);
-            return error.Eof;
-        }
-        pgot += rrc;
-    }
+    recvExact(sock_fd, payload_buf[0..hdr.payload_len]) catch |err| {
+        for (0..fd_count) |k| _ = linux.close(fds_out[k]);
+        return err;
+    };
 
     return .{
         .hdr = hdr,
         .payload_len = hdr.payload_len,
+        .fd_count = fd_count,
+    };
+}
+
+/// Receive a message + SCM_RIGHTS fds, heap-allocating the payload slice
+/// (bounded by `max_len <= MAX_MSG_PAYLOAD`) so callers can handle large
+/// `native_value_put` blobs without a 4 MiB stack buffer.
+pub fn recvMsgWithFdsAlloc(
+    sock_fd: i32,
+    gpa: std.mem.Allocator,
+    max_len: usize,
+    fds_out: *[MAX_CTRL_FDS]i32,
+) (SyscallError || std.mem.Allocator.Error)!RecvMsgAllocResult {
+    const head = try recvHeaderAndFds(sock_fd, fds_out);
+    const hdr = head.hdr;
+    const fd_count = head.fd_count;
+    const limit = @min(max_len, MAX_MSG_PAYLOAD);
+
+    if (hdr.payload_len > limit) {
+        for (0..fd_count) |k| _ = linux.close(fds_out[k]);
+        return error.PayloadTooLarge;
+    }
+
+    const buf = gpa.alloc(u8, hdr.payload_len) catch |err| {
+        for (0..fd_count) |k| _ = linux.close(fds_out[k]);
+        return err;
+    };
+    errdefer gpa.free(buf);
+
+    recvExact(sock_fd, buf) catch |err| {
+        for (0..fd_count) |k| _ = linux.close(fds_out[k]);
+        return err;
+    };
+
+    return .{
+        .hdr = hdr,
+        .payload = buf,
         .fd_count = fd_count,
     };
 }

@@ -150,6 +150,7 @@ pub fn exit(status: u8) noreturn {
 var proc_env_buf: [65536]u8 = undefined;
 var proc_env_len: usize = 0;
 var proc_env_ptrs: [1024][*:0]u8 = undefined;
+var proc_env_ptrs_z: [1025]?[*:0]const u8 = @splat(null);
 var proc_env_count: usize = 0;
 var proc_env_loaded: bool = false;
 
@@ -178,12 +179,15 @@ fn loadProcEnviron() void {
     var count: usize = 0;
     while (i < total and count < proc_env_ptrs.len) {
         if (proc_env_buf[i] != 0) {
-            proc_env_ptrs[count] = @ptrCast(&proc_env_buf[i]);
+            const p: [*:0]u8 = @ptrCast(&proc_env_buf[i]);
+            proc_env_ptrs[count] = p;
+            proc_env_ptrs_z[count] = p;
             count += 1;
             while (i < total and proc_env_buf[i] != 0) : (i += 1) {}
         }
         i += 1;
     }
+    proc_env_ptrs_z[count] = null;
     proc_env_count = count;
 }
 
@@ -214,6 +218,15 @@ pub fn environ() [][*:0]u8 {
     }
     loadProcEnviron();
     return proc_env_ptrs[0..proc_env_count];
+}
+
+/// Null-terminated environment pointer array for execve(2), libc-free safe.
+pub fn environZ() [*:null]const ?[*:0]const u8 {
+    if (@import("builtin").link_libc) {
+        return @ptrCast(std.c.environ);
+    }
+    loadProcEnviron();
+    return @ptrCast(&proc_env_ptrs_z);
 }
 
 pub fn write(fd: fd_t, bytes: []const u8) Error!usize {
