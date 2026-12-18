@@ -8,6 +8,41 @@ const std = @import("std");
 const posix = std.posix;
 const system = posix.system;
 const linux = std.os.linux;
+const sim_options = @import("virke_sim_options");
+
+pub const sim_enabled = sim_options.sim;
+
+/// Thread-local simulation hook table, compiled out completely unless -Dsim=true.
+pub const SimHooks = struct {
+    ctx: *anyopaque,
+    monotonicNs: *const fn (*anyopaque) u64,
+    nanoTimestamp: *const fn (*anyopaque) i128,
+    sleep: *const fn (*anyopaque, u64) void,
+    close: *const fn (*anyopaque, fd_t) bool,
+    write: *const fn (*anyopaque, fd_t, []const u8) ?(Error!usize),
+    send: *const fn (*anyopaque, fd_t, []const u8) ?(Error!usize),
+    socket: *const fn (*anyopaque, u32, u32, u32) Error!socket_t,
+    connect: *const fn (*anyopaque, socket_t, *const sockaddr, socklen_t) ?(Error!void),
+    bind: *const fn (*anyopaque, socket_t, *const sockaddr, socklen_t) ?(Error!void),
+    listen: *const fn (*anyopaque, socket_t, u31) ?(Error!void),
+    accept: *const fn (*anyopaque, socket_t, ?*sockaddr, ?*socklen_t, u32) ?(Error!socket_t),
+    shutdown: *const fn (*anyopaque, socket_t, ShutdownHow) ?(Error!void),
+    pipe2: *const fn (*anyopaque, O) Error![2]fd_t,
+};
+
+threadlocal var active_sim_hooks: ?*const SimHooks = null;
+
+pub fn bindSimHooks(hooks: ?*const SimHooks) ?*const SimHooks {
+    if (comptime !sim_enabled) return null;
+    const prev = active_sim_hooks;
+    active_sim_hooks = hooks;
+    return prev;
+}
+
+pub fn simHooksBound() bool {
+    if (comptime !sim_enabled) return false;
+    return active_sim_hooks != null;
+}
 
 pub const fd_t = posix.fd_t;
 pub const pid_t = posix.pid_t;
@@ -139,6 +174,10 @@ fn toZ(path: []const u8) Error![max_path_bytes - 1:0]u8 {
 }
 
 pub fn close(fd: fd_t) void {
+    std.debug.assert(fd >= 0);
+    if (comptime sim_enabled) {
+        if (active_sim_hooks) |h| if (h.close(h.ctx, fd)) return;
+    }
     _ = system.close(fd);
 }
 
@@ -230,7 +269,11 @@ pub fn environZ() [*:null]const ?[*:0]const u8 {
 }
 
 pub fn write(fd: fd_t, bytes: []const u8) Error!usize {
+    std.debug.assert(fd >= 0);
     if (bytes.len == 0) return 0;
+    if (comptime sim_enabled) {
+        if (active_sim_hooks) |h| if (h.write(h.ctx, fd, bytes)) |res| return res;
+    }
     return checkRetry(system.write, .{ fd, bytes.ptr, @min(bytes.len, 0x7ffff000) });
 }
 
@@ -238,12 +281,33 @@ pub fn write(fd: fd_t, bytes: []const u8) Error!usize {
 /// hung-up peer error.BrokenPipe instead of a SIGPIPE, which would kill a
 /// process that does not ignore it.
 pub fn send(fd: fd_t, bytes: []const u8) Error!usize {
+    std.debug.assert(fd >= 0);
     if (bytes.len == 0) return 0;
+    if (comptime sim_enabled) {
+        if (active_sim_hooks) |h| if (h.send(h.ctx, fd, bytes)) |res| return res;
+    }
     return checkRetry(system.sendto, .{ fd, bytes.ptr, @min(bytes.len, 0x7ffff000), posix.MSG.NOSIGNAL, null, 0 });
 }
 
 /// Writes every byte of iov, gathering, as 0.15's File.writevAll did.
 pub fn writevAll(fd: fd_t, iov: []posix.iovec_const) Error!void {
+    std.debug.assert(fd >= 0);
+    if (comptime sim_enabled) {
+        if (active_sim_hooks) |h| {
+            if (h.write(h.ctx, fd, &.{})) |_| {
+                for (iov) |v| {
+                    var rem = v.base[0..v.len];
+                    while (rem.len > 0) {
+                        const n = try write(fd, rem);
+                        std.debug.assert(n <= rem.len);
+                        if (n == 0) return error.BrokenPipe;
+                        rem = rem[n..];
+                    }
+                }
+                return;
+            }
+        }
+    }
     var i: usize = 0;
     while (i < iov.len) {
         var n = try checkRetry(system.writev, .{ fd, iov[i..].ptr, @as(c_uint, @intCast(@min(iov.len - i, 1024))) });
@@ -360,6 +424,9 @@ pub fn dup2(old_fd: fd_t, new_fd: fd_t) Error!void {
 }
 
 pub fn pipe2(flags: O) Error![2]fd_t {
+    if (comptime sim_enabled) {
+        if (active_sim_hooks) |h| return h.pipe2(h.ctx, flags);
+    }
     var fds: [2]fd_t = undefined;
     _ = try check(system.pipe2(&fds, flags));
     return fds;
@@ -470,22 +537,41 @@ pub fn waitpid(pid: pid_t, flags: u32) WaitPidResult {
 }
 
 pub fn socket(domain: u32, socket_type: u32, protocol: u32) Error!socket_t {
+    if (comptime sim_enabled) {
+        if (active_sim_hooks) |h| return h.socket(h.ctx, domain, socket_type, protocol);
+    }
     return @intCast(try check(system.socket(domain, socket_type, protocol)));
 }
 
 pub fn connect(sock: socket_t, addr: *const sockaddr, len: socklen_t) Error!void {
+    std.debug.assert(sock >= 0);
+    if (comptime sim_enabled) {
+        if (active_sim_hooks) |h| if (h.connect(h.ctx, sock, addr, len)) |res| return res;
+    }
     _ = try checkRetry(system.connect, .{ sock, addr, len });
 }
 
 pub fn bind(sock: socket_t, addr: *const sockaddr, len: socklen_t) Error!void {
+    std.debug.assert(sock >= 0);
+    if (comptime sim_enabled) {
+        if (active_sim_hooks) |h| if (h.bind(h.ctx, sock, addr, len)) |res| return res;
+    }
     _ = try check(system.bind(sock, addr, len));
 }
 
 pub fn listen(sock: socket_t, backlog: u31) Error!void {
+    std.debug.assert(sock >= 0);
+    if (comptime sim_enabled) {
+        if (active_sim_hooks) |h| if (h.listen(h.ctx, sock, backlog)) |res| return res;
+    }
     _ = try check(system.listen(sock, backlog));
 }
 
 pub fn accept(sock: socket_t, addr: ?*sockaddr, addr_size: ?*socklen_t, flags: u32) Error!socket_t {
+    std.debug.assert(sock >= 0);
+    if (comptime sim_enabled) {
+        if (active_sim_hooks) |h| if (h.accept(h.ctx, sock, addr, addr_size, flags)) |res| return res;
+    }
     return @intCast(try checkRetry(system.accept4, .{ sock, addr, addr_size, flags }));
 }
 
@@ -504,6 +590,10 @@ pub fn getsockoptError(sock: fd_t) Error!void {
 pub const ShutdownHow = enum { recv, send, both };
 
 pub fn shutdown(sock: socket_t, how: ShutdownHow) Error!void {
+    std.debug.assert(sock >= 0);
+    if (comptime sim_enabled) {
+        if (active_sim_hooks) |h| if (h.shutdown(h.ctx, sock, how)) |res| return res;
+    }
     _ = try check(system.shutdown(sock, switch (how) {
         .recv => posix.SHUT.RD,
         .send => posix.SHUT.WR,
@@ -527,6 +617,9 @@ fn clock(id: posix.clockid_t) i128 {
 
 /// Nanoseconds since the epoch (std.time.nanoTimestamp in 0.15).
 pub fn nanoTimestamp() i128 {
+    if (comptime sim_enabled) {
+        if (active_sim_hooks) |h| return h.nanoTimestamp(h.ctx);
+    }
     return clock(.REALTIME);
 }
 
@@ -542,11 +635,20 @@ pub fn timestamp() i64 {
 
 /// Nanoseconds on the monotonic clock, for intervals.
 pub fn monotonicNs() u64 {
+    if (comptime sim_enabled) {
+        if (active_sim_hooks) |h| return h.monotonicNs(h.ctx);
+    }
     return @intCast(clock(.MONOTONIC));
 }
 
 /// std.Thread.sleep in 0.15.
 pub fn sleep(ns: u64) void {
+    if (comptime sim_enabled) {
+        if (active_sim_hooks) |h| {
+            h.sleep(h.ctx, ns);
+            return;
+        }
+    }
     var req: posix.timespec = .{ .sec = @intCast(ns / std.time.ns_per_s), .nsec = @intCast(ns % std.time.ns_per_s) };
     var rem: posix.timespec = undefined;
     while (posix.errno(system.nanosleep(&req, &rem)) == .INTR) req = rem;

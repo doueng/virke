@@ -9,6 +9,8 @@ const std = @import("std");
 //   perf   hardware counters on the P-core's PMU, and pinning to a P-core
 //   bench  microbenchmarks against a stored baseline (benchSteps below)
 //   trace  Tracy zones and frames, empty unless -Dtracy=true
+//   sim    deterministic simulation substrate (clock, PRNG, transport, trace,
+//          double-run determinism gate, ddmin shrinker); routes sys with -Dsim=true
 //
 // and virke-guard, which fails a project that reaches into another
 // project's source (tools/guard.zig). A consumer adds virke to build.zig.zon
@@ -37,6 +39,12 @@ pub fn build(b: *std.Build) void {
     const trace_options = b.addOptions();
     trace_options.addOption(bool, "tracy", tracy);
 
+    // Deterministic simulation hooks for sys + sim: off unless -Dsim=true,
+    // keeping production builds free of branches and thread-local state.
+    const sim = b.option(bool, "sim", "Deterministic simulation hooks in sys and sim (default false)") orelse false;
+    const sim_options = b.addOptions();
+    sim_options.addOption(bool, "sim", sim);
+
     // A module joins only when two or more projects use it.
     const modules = [_]struct { name: []const u8, root: []const u8, deps: []const []const u8 = &.{} }{
         .{ .name = "sys", .root = "src/sys.zig" },
@@ -46,6 +54,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "trace", .root = "src/trace.zig" },
         .{ .name = "sgtg2", .root = "src/sgtg2.zig" },
         .{ .name = "facts", .root = "src/facts.zig", .deps = &.{"sys"} },
+        .{ .name = "sim", .root = "src/sim.zig", .deps = &.{ "sys", "alloc" } },
     };
 
     const test_step = b.step("test", "every module's tests and the guard's");
@@ -56,6 +65,9 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         for (m.deps) |d| mod.addImport(d, b.modules.get(d).?);
+        if (std.mem.eql(u8, m.name, "sys")) {
+            mod.addOptions("virke_sim_options", sim_options);
+        }
         if (std.mem.eql(u8, m.name, "trace")) {
             mod.addOptions("virke_trace_options", trace_options);
             if (tracy) if (b.lazyDependency("ztracy", .{ .target = target, .optimize = optimize, .enable_ztracy = true })) |zt| {
@@ -68,13 +80,15 @@ pub fn build(b: *std.Build) void {
         // needs libc and C++, so its tests link libc only.
         for ([_]bool{ true, false }) |libc| {
             if (tracy and !libc and std.mem.eql(u8, m.name, "trace")) continue;
-            const t = b.addTest(.{ .root_module = b.createModule(.{
+            const test_mod = b.createModule(.{
                 .root_source_file = b.path(b.fmt("test/{s}_test.zig", .{m.name})),
                 .target = target,
                 .optimize = optimize,
                 .link_libc = libc,
                 .imports = &.{.{ .name = m.name, .module = mod }},
-            }) });
+            });
+            for (m.deps) |d| test_mod.addImport(d, b.modules.get(d).?);
+            const t = b.addTest(.{ .root_module = test_mod });
             t.linkage = .static;
             test_step.dependOn(&b.addRunArtifact(t).step);
         }

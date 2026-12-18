@@ -14,6 +14,7 @@ or more projects use it.
 | `perf` | Hardware counters (cycles, instructions, branches, branch misses) on the PMU of the core the thread runs on, and `pinFast`, which pins to a P-core (the M1's 4-7) | through `bench` |
 | `bench` | Microbenchmarks: calibrated samples on a P-core, counters and allocations per op, a JSON baseline and a gate (instructions, allocations, Mann-Whitney on time) | snabb, Tern, segel, skal, roder |
 | `trace` | Tracy zones, frames and plots; empty inline functions unless built with `-Dtracy=true`, which fetches ztracy (a lazy dependency) | snabb, Tern, segel |
+| `sim` | Deterministic simulation substrate (`SimClock`, `RngTree`, `FaultProfile`, `Scheduler`, `SimTransport`, `.vsim` trace, `SimAllocator`, double-run determinism gate, `ddmin` shrinker); routes `sys` when built with `-Dsim=true` | roder, segel, snabb, varv |
 
 `virke-guard` (tools/guard.zig) fails a project that reaches into another
 project's source: a build.zig.zon `.path` dependency (except ones a

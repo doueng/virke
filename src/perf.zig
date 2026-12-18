@@ -91,6 +91,8 @@ pub const Counters = struct {
     }
 
     pub fn start(c: *Counters) void {
+        std.debug.assert(c.len > 0 and c.len <= all_events.len);
+        std.debug.assert(c.fds[0] >= 0);
         _ = linux.ioctl(c.fds[0], linux.PERF.EVENT_IOC.RESET, linux.PERF.IOC_FLAG_GROUP);
         _ = linux.ioctl(c.fds[0], linux.PERF.EVENT_IOC.ENABLE, linux.PERF.IOC_FLAG_GROUP);
     }
@@ -98,11 +100,13 @@ pub const Counters = struct {
     /// Stops the group and reads it, scaled up when the kernel multiplexed
     /// it (ran it for part of the time it was enabled).
     pub fn stop(c: *Counters) Values {
+        std.debug.assert(c.len > 0 and c.fds[0] >= 0);
         _ = linux.ioctl(c.fds[0], linux.PERF.EVENT_IOC.DISABLE, linux.PERF.IOC_FLAG_GROUP);
         return c.read();
     }
 
     pub fn read(c: *Counters) Values {
+        std.debug.assert(c.len > 0 and c.len <= all_events.len);
         // nr, time_enabled, time_running, then one value per event.
         var buf: [3 + all_events.len]u64 = undefined;
         const want = (3 + c.len) * @sizeOf(u64);
@@ -209,10 +213,12 @@ pub const CpuSet = struct {
     bits: linux.cpu_set_t = @splat(0),
 
     pub fn add(s: *CpuSet, cpu: u32) void {
+        std.debug.assert(cpu < max);
         const w = @bitSizeOf(usize);
         s.bits[cpu / w] |= @as(usize, 1) << @intCast(cpu % w);
     }
     pub fn has(s: CpuSet, cpu: u32) bool {
+        std.debug.assert(cpu < max);
         const w = @bitSizeOf(usize);
         return s.bits[cpu / w] & (@as(usize, 1) << @intCast(cpu % w)) != 0;
     }

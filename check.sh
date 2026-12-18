@@ -13,10 +13,14 @@ elif command -v guix >/dev/null; then
 fi
 echo '== fmt'
 zig fmt --check build.zig src test
-echo '== tests (Debug)'
+echo '== tests (Debug, -Dsim=false)'
 zig build test --summary new
-echo '== tests (ReleaseSafe)'
+echo '== tests (Debug, -Dsim=true)'
+zig build test -Dsim=true --summary new
+echo '== tests (ReleaseSafe, -Dsim=false)'
 zig build test -Doptimize=ReleaseSafe --summary new
+echo '== tests (ReleaseSafe, -Dsim=true)'
+zig build test -Doptimize=ReleaseSafe -Dsim=true --summary new
 echo '== benchmarks (test/bench_demo.zig): allocations, then the perf gate'
 zig build check-allocations
 zig build perf -- --no-record

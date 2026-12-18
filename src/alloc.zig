@@ -38,13 +38,21 @@ pub const Stats = struct {
     /// What happened between `earlier` and this snapshot. live and peak are
     /// this snapshot's.
     pub fn since(s: Stats, earlier: Stats) Stats {
+        std.debug.assert(s.allocs >= earlier.allocs);
+        std.debug.assert(s.frees >= earlier.frees);
+        std.debug.assert(s.resizes >= earlier.resizes);
+        std.debug.assert(s.failed >= earlier.failed);
+        std.debug.assert(s.bytes >= earlier.bytes);
         var d = s;
         d.allocs -= earlier.allocs;
         d.frees -= earlier.frees;
         d.resizes -= earlier.resizes;
         d.failed -= earlier.failed;
         d.bytes -= earlier.bytes;
-        for (&d.histogram, earlier.histogram) |*h, e| h.* -= e;
+        for (&d.histogram, earlier.histogram) |*h, e| {
+            std.debug.assert(h.* >= e);
+            h.* -= e;
+        }
         return d;
     }
 
@@ -133,9 +141,14 @@ pub const Tracking = struct {
             s.allocs += 1;
             s.histogram[bucket(new_len)] += 1;
         } else s.resizes += 1;
-        if (new_len > old_len) s.bytes += new_len - old_len;
+        if (new_len > old_len) {
+            s.bytes += new_len - old_len;
+        } else {
+            std.debug.assert(s.live >= old_len - new_len);
+        }
         s.live = s.live + new_len - old_len;
         s.peak = @max(s.peak, s.live);
+        std.debug.assert(s.peak >= s.live);
     }
 
     fn alloc(ctx: *anyopaque, len: usize, a: Alignment, ra: usize) ?[*]u8 {
@@ -168,6 +181,7 @@ pub const Tracking = struct {
         t.acquire();
         defer t.release();
         t.stats.frees += 1;
+        std.debug.assert(t.stats.live >= mem.len);
         t.stats.live -= mem.len;
     }
 
@@ -182,5 +196,7 @@ pub const Tracking = struct {
 /// The histogram bucket of a size: floor(log2), capped.
 pub fn bucket(len: usize) usize {
     if (len == 0) return 0;
-    return @min(buckets - 1, std.math.log2_int(usize, len));
+    const b = @min(buckets - 1, std.math.log2_int(usize, len));
+    std.debug.assert(b < buckets);
+    return b;
 }
