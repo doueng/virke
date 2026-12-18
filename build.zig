@@ -45,6 +45,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "bench", .root = "src/bench.zig", .deps = &.{ "alloc", "perf" } },
         .{ .name = "trace", .root = "src/trace.zig" },
         .{ .name = "sgtg2", .root = "src/sgtg2.zig" },
+        .{ .name = "facts", .root = "src/facts.zig", .deps = &.{"sys"} },
     };
 
     const test_step = b.step("test", "every module's tests and the guard's");
