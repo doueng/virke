@@ -304,7 +304,17 @@ pub const Sgtg2Slab = extern struct {
 };
 
 // ---------------------------------------------------------------------------
-// SPSC Input Ring (optional 64 KiB sealed memfd for native SGTG v2 clients)
+// MPSC Input Ring (optional 64 KiB sealed memfd for native SGTG v2 clients)
+//
+// Several producers (segel for keyboard/pointer, kaj for scroll/ctl) push;
+// one consumer pops. A producer claims a slot by advancing `reserve`, a
+// 64-bit ticket that never wraps (so a compare-and-swap cannot succeed on a
+// stale value), writes the slot, then waits for every earlier ticket to
+// commit and publishes its own by storing `tail`. `head`, `tail` and the
+// slots keep their SPSC layout, so pop() is unchanged: every slot below
+// `tail` is fully written. A producer that dies between reserving and
+// committing stalls later producers; the ring is per-session shared memory,
+// so this is the same failure as losing that producer's socket.
 // ---------------------------------------------------------------------------
 
 pub const INPUT_MAGIC: u32 = 0x32494753; // "SGI2"
@@ -344,18 +354,48 @@ pub const InputEvent = extern struct {
 pub const InputRing = extern struct {
     magic: u32 = INPUT_MAGIC,
     version: u32 = VERSION,
-    head: u32 = 0, // atomic consumer index
-    tail: u32 = 0, // atomic producer index
+    head: u32 = 0, // atomic consumer index (slot)
+    tail: u32 = 0, // atomic committed index (slot)
     capacity: u32 = INPUT_RING_CAP,
-    _pad: [108]u8 = @splat(0),
+    _pad0: u32 = 0,
+    reserve: u64 = 0, // atomic producer ticket; slot = reserve % capacity
+    _pad: [96]u8 = @splat(0),
     events: [INPUT_RING_CAP]InputEvent = @splat(InputEvent{}),
 
+    /// Push from any number of threads or processes. Returns false when
+    /// the ring is full (the event is not queued).
     pub fn push(self: *InputRing, ev: InputEvent) bool {
-        const tail = @atomicLoad(u32, &self.tail, .monotonic);
-        const head = @atomicLoad(u32, &self.head, .acquire);
-        const next: u32 = @intCast((@as(usize, tail) + 1) % INPUT_RING_CAP);
-        if (next == head) return false;
-        self.events[tail] = ev;
+        // Tickets are acquired and the CAS is acq_rel so each producer
+        // reads a head at least as new as the one the previous ticket's
+        // owner checked. With a monotonic ticket a head more than a lap
+        // stale could pass the modular full check and overwrite unread
+        // slots (the MPSC test catches this in ReleaseSafe).
+        var ticket = @atomicLoad(u64, &self.reserve, .acquire);
+        const slot: u32, const next: u32 = while (true) {
+            const s: u32 = @intCast(ticket % INPUT_RING_CAP);
+            const n: u32 = @intCast((@as(usize, s) + 1) % INPUT_RING_CAP);
+            // The ticket CAS rules out a lap of reserve between here and
+            // the claim; head only moves toward tail, so a newer head only
+            // frees space. A
+            // stale ticket can look full against a newer head, so report
+            // full only when the ticket was current when head was read.
+            if (n == @atomicLoad(u32, &self.head, .acquire)) {
+                const cur = @atomicLoad(u64, &self.reserve, .acquire);
+                if (cur == ticket) return false;
+                ticket = cur;
+                continue;
+            }
+            ticket = @cmpxchgWeak(u64, &self.reserve, ticket, ticket + 1, .acq_rel, .acquire) orelse
+                break .{ s, n };
+        };
+        self.events[slot] = ev;
+        // Commit in ticket order. Acquire chains earlier producers' slot
+        // writes into our release, so the consumer sees all of them.
+        var spins: u32 = 0;
+        while (@atomicLoad(u32, &self.tail, .acquire) != slot) {
+            spins +%= 1;
+            if (spins % 64 == 0) _ = linux.sched_yield() else std.atomic.spinLoopHint();
+        }
         @atomicStore(u32, &self.tail, next, .release);
         return true;
     }

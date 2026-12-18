@@ -145,6 +145,103 @@ test "sgtg2 SPSC InputRing push/pop and wraparound" {
     try std.testing.expect(ring.pop() == null);
 }
 
+test "sgtg2 InputRing reports full at capacity - 1 and keeps every queued event" {
+    var ring: sgtg2.InputRing = .{};
+    for (0..3) |lap| {
+        for (0..sgtg2.INPUT_RING_CAP - 1) |i| try std.testing.expect(ring.push(tagged(@intCast(lap), @intCast(i))));
+        try std.testing.expect(!ring.push(tagged(9, 9)));
+        for (0..sgtg2.INPUT_RING_CAP - 1) |i| {
+            const ev = ring.pop() orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualSlices(u8, std.mem.asBytes(&tagged(@intCast(lap), @intCast(i))), std.mem.asBytes(&ev));
+        }
+        try std.testing.expect(ring.pop() == null);
+    }
+}
+
+/// An event whose every field is derived from (producer, seq), so the
+/// consumer can rebuild it and compare all 64 bytes: a torn or mixed slot
+/// differs somewhere.
+fn tagged(producer: u32, seq: u32) sgtg2.InputEvent {
+    const h = (producer +% 1) *% 0x9E3779B1 ^ seq *% 0x85EBCA77;
+    var ev: sgtg2.InputEvent = .{
+        .kind = @truncate(h),
+        .mods = @truncate(h >> 8),
+        .state = @truncate(h >> 16),
+        .utf8_len = @truncate(h >> 24),
+        .keysym = seq,
+        .keycode = h,
+        .button = ~h,
+        .x_px = @floatFromInt(seq),
+        .y_px = @floatFromInt(producer),
+        .dx_px = @floatFromInt(h >> 8),
+        .dy_px = @floatFromInt(h >> 16),
+        .width = h ^ 0xAAAAAAAA,
+        .height = h ^ 0x55555555,
+        .scale_num = @truncate(h),
+        .scale_den = @truncate(h >> 16),
+        .table_id = producer,
+    };
+    for (&ev.utf8, 0..) |*b, i| b.* = @truncate(h >> @intCast(i % 4 * 8) ^ i);
+    return ev;
+}
+
+const mpsc_producers = 4;
+const mpsc_per_producer = 25_000;
+
+/// go: 0 = wait, 1 = run, 2 = stop (the consumer failed; quit so join returns).
+fn mpscProduce(ring: *sgtg2.InputRing, producer: u32, go: *const std.atomic.Value(u8)) void {
+    while (go.load(.acquire) == 0) std.atomic.spinLoopHint();
+    for (0..mpsc_per_producer) |seq| {
+        const ev = tagged(producer, @intCast(seq));
+        while (!ring.push(ev)) {
+            if (go.load(.monotonic) == 2) return;
+            std.atomic.spinLoopHint();
+        }
+    }
+}
+
+test "sgtg2 MPSC InputRing: concurrent producers lose, tear, duplicate or reorder nothing" {
+    // 64 KiB on the heap, not the test stack, so it is shared like the memfd.
+    const ring = try std.testing.allocator.create(sgtg2.InputRing);
+    defer std.testing.allocator.destroy(ring);
+    ring.* = .{};
+    var go = std.atomic.Value(u8).init(0);
+    var threads: [mpsc_producers]std.Thread = undefined;
+    var spawned: usize = 0;
+    // On any failure, stop and join the producers before the ring is freed.
+    defer {
+        go.store(2, .release);
+        for (threads[0..spawned]) |t| t.join();
+    }
+    for (&threads, 0..) |*t, p| {
+        t.* = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, mpscProduce, .{ ring, @as(u32, @intCast(p)), &go });
+        spawned += 1;
+    }
+    go.store(1, .release);
+
+    // This thread is the single consumer. Per producer, sequence numbers
+    // must arrive exactly 0, 1, 2, ...: a loss, duplicate or reorder breaks
+    // that, and a torn slot breaks the byte comparison.
+    var next_seq: [mpsc_producers]u32 = @splat(0);
+    var received: usize = 0;
+    while (received < mpsc_producers * mpsc_per_producer) {
+        const ev = ring.pop() orelse {
+            std.atomic.spinLoopHint();
+            continue;
+        };
+        const p = ev.table_id;
+        try std.testing.expect(p < mpsc_producers);
+        try std.testing.expectEqual(next_seq[p], ev.keysym);
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&tagged(p, next_seq[p])), std.mem.asBytes(&ev));
+        next_seq[p] += 1;
+        received += 1;
+    }
+    // Every event arrived, so every producer has returned; the deferred
+    // join cannot block, and nothing is left behind them.
+    try std.testing.expect(ring.pop() == null);
+    for (next_seq) |n| try std.testing.expectEqual(@as(u32, mpsc_per_producer), n);
+}
+
 test "sgtg2 SCM_RIGHTS send/recv with sealed memfd + wake eventfd + peercred" {
     var sv: [2]i32 = .{ -1, -1 };
     const rc = linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sv);
