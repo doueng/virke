@@ -10,6 +10,7 @@ test "sgtg2 ABI sizes and cache-line alignment" {
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(sgtg2.LayerRect));
     try std.testing.expectEqual(@as(usize, 192), @sizeOf(sgtg2.TableDesc));
     try std.testing.expectEqual(@as(usize, 65536), @sizeOf(sgtg2.InputRing));
+    try std.testing.expectEqual(@as(usize, 22), @sizeOf(sgtg2.PhoneDeltaHeader));
     try std.testing.expectEqual(@as(usize, 128), @offsetOf(sgtg2.Sgtg2SlabHeader, "surface_id"));
 }
 
@@ -293,18 +294,149 @@ test "sgtg2 phone binary delta roundtrip" {
         .pane_id = 3,
         .gen = 42,
         .cols = 80,
-        .rows = 24,
+        .rows = 320,
         .cursor_x = 3,
         .cursor_y = 0,
         .flags = sgtg2.PHONE_FLAG_KEYFRAME | sgtg2.PHONE_FLAG_CURSOR_VIS,
-        .changed_rows = 1,
+        .changed_rows = 300,
     });
+    try std.testing.expectEqual(sgtg2.PHONE_HEADER_LEN, hlen);
     const rlen = try sgtg2.encodePhoneRow(buf[hlen..], 0, &cells);
     try std.testing.expect(rlen > 4);
     const hdr = try sgtg2.readPhoneHeader(buf[0..hlen]);
     try std.testing.expectEqual(@as(u16, 3), hdr.pane_id);
     try std.testing.expectEqual(@as(u64, 42), hdr.gen);
-    try std.testing.expectEqual(@as(u8, 1), hdr.changed_rows);
+    try std.testing.expectEqual(@as(u16, 300), hdr.changed_rows);
     const run_count = std.mem.readInt(u16, buf[hlen + 2 ..][0..2], .little);
     try std.testing.expectEqual(@as(u16, 2), run_count);
+}
+
+test "sgtg2 FrameMeta per-frame metrics and legacy header fallback" {
+    const slab = try std.testing.allocator.create(sgtg2.Sgtg2Slab);
+    defer std.testing.allocator.destroy(slab);
+    slab.* = .{};
+
+    var writer = sgtg2.SlabWriter.init(slab, 7);
+    slab.hdr.cell_w = 12;
+    slab.hdr.cell_h = 24;
+    slab.hdr.base_font_px = 20;
+    slab.hdr.asc = 19;
+
+    // Frame 1 without setMetrics: resolveMetrics falls back to slab.hdr
+    {
+        const slot = writer.beginFrame();
+        slot.meta.flags = sgtg2.FLAG_READY;
+        _ = writer.commitFrame();
+    }
+    const snap1 = sgtg2.beginRead(slab) orelse return error.TestUnexpectedResult;
+    const m1 = snap1.meta.resolveMetrics(&slab.hdr);
+    try std.testing.expectEqual(@as(u16, 12), m1.cell_w);
+    try std.testing.expectEqual(@as(u16, 24), m1.cell_h);
+
+    // Frame 2 with setMetrics: resolveMetrics reads seqlock-protected meta fields
+    writer.setMetrics(.{
+        .phys_w = 2560,
+        .phys_h = 1600,
+        .scale_num = 8,
+        .scale_den = 5,
+        .base_font_px = 28,
+        .cell_w = 17,
+        .cell_h = 36,
+        .asc = 29,
+        .ul_pos = 32,
+        .ul_th = 2,
+        .st_pos = 18,
+        .st_th = 2,
+    });
+    {
+        const slot = writer.beginFrame();
+        slot.meta.flags = sgtg2.FLAG_READY;
+        _ = writer.commitFrame();
+    }
+    const snap2 = sgtg2.beginRead(slab) orelse return error.TestUnexpectedResult;
+    const m2 = snap2.meta.resolveMetrics(&slab.hdr);
+    try std.testing.expectEqual(@as(u32, 2560), m2.phys_w);
+    try std.testing.expectEqual(@as(u16, 17), m2.cell_w);
+    try std.testing.expectEqual(@as(u16, 36), m2.cell_h);
+    try std.testing.expectEqual(@as(u16, 28), m2.base_font_px);
+    // Header remained untouched (no unsynchronized header mutation)
+    try std.testing.expectEqual(@as(u16, 12), slab.hdr.cell_w);
+}
+
+fn seqlockWriterThread(slab: *sgtg2.Sgtg2Slab, stop: *std.atomic.Value(u8)) void {
+    var writer = sgtg2.SlabWriter.init(slab, 99);
+    var gen: u32 = 1;
+    while (stop.load(.acquire) == 0) : (gen +%= 1) {
+        const cw: u16 = 10 + @as(u16, @intCast(gen % 20));
+        const ch: u16 = cw * 2;
+        writer.setMetrics(.{
+            .phys_w = @as(u32, cw) * 80,
+            .phys_h = @as(u32, ch) * 24,
+            .scale_num = 8,
+            .scale_den = 5,
+            .base_font_px = cw + 4,
+            .cell_w = cw,
+            .cell_h = ch,
+            .asc = ch - 4,
+            .ul_pos = ch - 2,
+            .ul_th = 2,
+            .st_pos = ch / 2,
+            .st_th = 2,
+        });
+        const slot = writer.beginFrame();
+        slot.meta.flags = sgtg2.FLAG_READY;
+        slot.meta.cols = 64;
+        slot.meta.rows = 1;
+        slot.meta.cell_count = 64;
+        for (0..64) |i| {
+            slot.cells[i] = .{
+                .cp = gen,
+                .fg_rgba = gen ^ 0x5A5A5A5A,
+                .bg_rgba = cw,
+                .attrs = ch,
+            };
+        }
+        _ = writer.commitFrame();
+        if (gen >= 40_000) break;
+    }
+    stop.store(1, .release);
+}
+
+test "sgtg2 concurrent seqlock reader never observes a torn frame or metric mismatch" {
+    const slab = try std.testing.allocator.create(sgtg2.Sgtg2Slab);
+    defer std.testing.allocator.destroy(slab);
+    slab.* = .{};
+
+    var stop = std.atomic.Value(u8).init(0);
+    const t = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, seqlockWriterThread, .{ slab, &stop });
+    defer {
+        stop.store(1, .release);
+        t.join();
+    }
+
+    var validated: usize = 0;
+    while (stop.load(.acquire) == 0 or validated == 0) {
+        const snap = sgtg2.beginRead(slab) orelse {
+            std.atomic.spinLoopHint();
+            continue;
+        };
+        const m = snap.meta.resolveMetrics(&slab.hdr);
+        var copy: [64]sgtg2.TermCell = undefined;
+        @memcpy(&copy, snap.slot.cells[0..64]);
+        if (!sgtg2.validateSeq(slab, snap.slot_idx, snap.seq)) continue;
+
+        // Every validated read MUST be 100% consistent across all 64 cells and metrics
+        const expected_gen = copy[0].cp;
+        try std.testing.expectEqual(m.cell_w * 2, m.cell_h);
+        try std.testing.expectEqual(@as(u32, m.cell_w) * 80, m.phys_w);
+        for (copy) |c| {
+            try std.testing.expectEqual(expected_gen, c.cp);
+            try std.testing.expectEqual(expected_gen ^ 0x5A5A5A5A, c.fg_rgba);
+            try std.testing.expectEqual(@as(u32, m.cell_w), c.bg_rgba);
+            try std.testing.expectEqual(@as(u32, m.cell_h), c.attrs);
+        }
+        validated += 1;
+        if (validated >= 20_000) break;
+    }
+    try std.testing.expect(validated > 0);
 }

@@ -5,7 +5,27 @@
 //! Apple M1), triple-buffered seqlock synchronization, sealed-memfd capability helpers,
 //! SCM_RIGHTS FD framing, SPSC input ring, and phone binary grid delta encoding.
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
+
+/// Store-store barrier for seqlock writers: prevents payload writes from
+/// hoisting above the odd `slot_seq` store on weakly ordered CPUs (AArch64/M1).
+inline fn smpWriteBarrier() void {
+    switch (builtin.cpu.arch) {
+        .aarch64, .aarch64_be => asm volatile ("dmb ishst" ::: .{ .memory = true }),
+        else => asm volatile ("" ::: .{ .memory = true }),
+    }
+}
+
+/// Load-load barrier for seqlock readers: prevents prior non-atomic reads of
+/// slot metadata/payload from sinking below the closing `slot_seq` load on
+/// weakly ordered CPUs (AArch64/M1).
+inline fn smpReadBarrier() void {
+    switch (builtin.cpu.arch) {
+        .aarch64, .aarch64_be => asm volatile ("dmb ishld" ::: .{ .memory = true }),
+        else => asm volatile ("" ::: .{ .memory = true }),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Constants & TigerStyle static bounds
@@ -133,6 +153,21 @@ pub const Sgtg2SlabHeader = extern struct {
     _pad_cl1: [88]u8 = @splat(0),
 };
 
+pub const FrameMetrics = struct {
+    phys_w: u32 = 0,
+    phys_h: u32 = 0,
+    scale_num: u16 = 8,
+    scale_den: u16 = 5,
+    base_font_px: u16 = 20,
+    cell_w: u16 = 12,
+    cell_h: u16 = 24,
+    asc: u16 = 19,
+    ul_pos: u16 = 21,
+    ul_th: u16 = 2,
+    st_pos: u16 = 12,
+    st_th: u16 = 2,
+};
+
 pub const FrameMeta = extern struct {
     frame_gen: u64 = 0,
     flags: u32 = 0,
@@ -161,7 +196,56 @@ pub const FrameMeta = extern struct {
     row_dirty: [8]u64 = @splat(0),
     damage_rect_count: u32 = 0,
     damage_rects: [MAX_DAMAGE_RECTS][4]i16 = @splat(.{ 0, 0, 0, 0 }),
-    _pad1: [36]u8 = @splat(0),
+    // Per-frame seqlock-protected geometry & font metrics (replaces unsynchronized
+    // in-place mutations to Sgtg2SlabHeader on resize / output scale / font zoom).
+    phys_w: u32 = 0,
+    phys_h: u32 = 0,
+    scale_num: u16 = 0,
+    scale_den: u16 = 0,
+    base_font_px: u16 = 0,
+    cell_w: u16 = 0,
+    cell_h: u16 = 0,
+    asc: u16 = 0,
+    ul_pos: u16 = 0,
+    ul_th: u16 = 0,
+    st_pos: u16 = 0,
+    st_th: u16 = 0,
+    _pad1: [8]u8 = @splat(0),
+
+    pub fn setMetrics(self: *FrameMeta, m: FrameMetrics) void {
+        self.phys_w = m.phys_w;
+        self.phys_h = m.phys_h;
+        self.scale_num = m.scale_num;
+        self.scale_den = m.scale_den;
+        self.base_font_px = m.base_font_px;
+        self.cell_w = m.cell_w;
+        self.cell_h = m.cell_h;
+        self.asc = m.asc;
+        self.ul_pos = m.ul_pos;
+        self.ul_th = m.ul_th;
+        self.st_pos = m.st_pos;
+        self.st_th = m.st_th;
+    }
+
+    /// Resolve effective metrics for this frame, preferring the seqlock-protected
+    /// per-frame fields and falling back to `hdr` for legacy producers that leave
+    /// them zero.
+    pub fn resolveMetrics(self: *const FrameMeta, hdr: *const Sgtg2SlabHeader) FrameMetrics {
+        return .{
+            .phys_w = if (self.phys_w != 0) self.phys_w else hdr.phys_w,
+            .phys_h = if (self.phys_h != 0) self.phys_h else hdr.phys_h,
+            .scale_num = if (self.scale_num != 0) self.scale_num else hdr.scale_num,
+            .scale_den = if (self.scale_den != 0) self.scale_den else hdr.scale_den,
+            .base_font_px = if (self.base_font_px != 0) self.base_font_px else hdr.base_font_px,
+            .cell_w = if (self.cell_w != 0) self.cell_w else hdr.cell_w,
+            .cell_h = if (self.cell_h != 0) self.cell_h else hdr.cell_h,
+            .asc = if (self.asc != 0) self.asc else hdr.asc,
+            .ul_pos = if (self.ul_pos != 0) self.ul_pos else hdr.ul_pos,
+            .ul_th = if (self.ul_th != 0) self.ul_th else hdr.ul_th,
+            .st_pos = if (self.st_pos != 0) self.st_pos else hdr.st_pos,
+            .st_th = if (self.st_th != 0) self.st_th else hdr.st_th,
+        };
+    }
 
     pub fn markRowDirty(self: *FrameMeta, row: usize) void {
         if (row >= MAX_ROWS) return;
@@ -492,6 +576,8 @@ pub const PHONE_FLAG_CURSOR_VIS: u8 = 1 << 1;
 pub const PHONE_FLAG_DEFLATE: u8 = 1 << 2;
 pub const PHONE_FLAG_HAS_STRUCTURED_VAL: u8 = 1 << 3;
 
+pub const PHONE_HEADER_LEN: usize = 22;
+
 pub const PhoneDeltaHeader = extern struct {
     pane_id: u16 = 0,
     gen: u64 align(1) = 0,
@@ -500,7 +586,8 @@ pub const PhoneDeltaHeader = extern struct {
     cursor_x: i16 = 0,
     cursor_y: i16 = 0,
     flags: u8 = 0,
-    changed_rows: u8 = 0,
+    _pad: u8 = 0,
+    changed_rows: u16 = 0,
 };
 
 pub const PhoneRowRun = struct {
@@ -568,9 +655,9 @@ pub fn encodePhoneRow(out: []u8, row_idx: u16, cells: []const TermCell) error{No
     return pos;
 }
 
-/// Encode a full PhoneDeltaHeader into the first 20 bytes of `out`.
+/// Encode a full PhoneDeltaHeader into the first 22 bytes of `out`.
 pub fn writePhoneHeader(out: []u8, hdr: PhoneDeltaHeader) error{NoSpaceLeft}!usize {
-    if (out.len < 20) return error.NoSpaceLeft;
+    if (out.len < PHONE_HEADER_LEN) return error.NoSpaceLeft;
     std.mem.writeInt(u16, out[0..2], hdr.pane_id, .little);
     std.mem.writeInt(u64, out[2..10], hdr.gen, .little);
     std.mem.writeInt(u16, out[10..12], hdr.cols, .little);
@@ -578,12 +665,13 @@ pub fn writePhoneHeader(out: []u8, hdr: PhoneDeltaHeader) error{NoSpaceLeft}!usi
     std.mem.writeInt(i16, out[14..16], hdr.cursor_x, .little);
     std.mem.writeInt(i16, out[16..18], hdr.cursor_y, .little);
     out[18] = hdr.flags;
-    out[19] = hdr.changed_rows;
-    return 20;
+    out[19] = 0;
+    std.mem.writeInt(u16, out[20..22], hdr.changed_rows, .little);
+    return PHONE_HEADER_LEN;
 }
 
 pub fn readPhoneHeader(in: []const u8) error{Truncated}!PhoneDeltaHeader {
-    if (in.len < 20) return error.Truncated;
+    if (in.len < PHONE_HEADER_LEN) return error.Truncated;
     return .{
         .pane_id = std.mem.readInt(u16, in[0..2], .little),
         .gen = std.mem.readInt(u64, in[2..10], .little),
@@ -592,12 +680,13 @@ pub fn readPhoneHeader(in: []const u8) error{Truncated}!PhoneDeltaHeader {
         .cursor_x = std.mem.readInt(i16, in[14..16], .little),
         .cursor_y = std.mem.readInt(i16, in[16..18], .little),
         .flags = in[18],
-        .changed_rows = in[19],
+        ._pad = in[19],
+        .changed_rows = std.mem.readInt(u16, in[20..22], .little),
     };
 }
 
 // ---------------------------------------------------------------------------
-// Wait-Free Triple-Buffer Writer & Seqlock Reader
+// Triple-Buffer Writer & Optimistic Seqlock Reader
 // ---------------------------------------------------------------------------
 
 pub const SlabWriter = struct {
@@ -605,6 +694,8 @@ pub const SlabWriter = struct {
     next_slot: u32 = 0,
     writing_slot: ?u32 = null,
     gen: u64 = 0,
+    metrics: FrameMetrics = .{},
+    has_metrics: bool = false,
 
     pub fn init(slab: *Sgtg2Slab, surface_id: u64) SlabWriter {
         slab.hdr = .{ .surface_id = surface_id };
@@ -612,6 +703,14 @@ pub const SlabWriter = struct {
         @atomicStore(u32, &slab.hdr.published_slot, 0, .release);
         @atomicStore(u64, &slab.hdr.pub_gen, 0, .release);
         return .{ .slab = slab, .next_slot = 1, .writing_slot = null, .gen = 0 };
+    }
+
+    /// Update per-frame geometry and font metrics. Written atomically into each
+    /// published `FrameSlot.meta` inside the seqlock window (never racing on
+    /// `Sgtg2SlabHeader`).
+    pub fn setMetrics(self: *SlabWriter, m: FrameMetrics) void {
+        self.metrics = m;
+        self.has_metrics = true;
     }
 
     /// Acquire a non-published slot and mark its seqlock odd (writing).
@@ -627,9 +726,12 @@ pub const SlabWriter = struct {
         const seq = @atomicLoad(u64, &self.slab.hdr.slot_seq[w], .monotonic);
         const odd_seq = (seq & ~@as(u64, 1)) + 1;
         @atomicStore(u64, &self.slab.hdr.slot_seq[w], odd_seq, .release);
+        // Order odd `slot_seq` visibly before any subsequent payload stores on AArch64.
+        smpWriteBarrier();
         self.writing_slot = w;
         const slot = &self.slab.slots[w];
         slot.meta = .{ .frame_gen = self.gen + 1 };
+        if (self.has_metrics) slot.meta.setMetrics(self.metrics);
         return slot;
     }
 
@@ -654,7 +756,7 @@ pub const ReadResult = struct {
     slot: *const FrameSlot,
 };
 
-/// Bounds-validated wait-free snapshot acquisition on a read-only mapped slab.
+/// Bounds-validated optimistic seqlock snapshot acquisition on a read-only mapped slab.
 /// Caller MUST re-check `validateSeq(slab, res.slot_idx, res.seq)` after reading
 /// variable payload slices (cells/spans/utf8/images/rects/tables) from `res.slot`.
 pub fn beginRead(slab: *const Sgtg2Slab) ?ReadResult {
@@ -671,9 +773,11 @@ pub fn beginRead(slab: *const Sgtg2Slab) ?ReadResult {
         if ((seq0 & 1) != 0 or seq0 == 0) continue;
         const slot = &slab.slots[idx];
         const meta = slot.meta;
-        if (!validateMeta(&meta)) continue;
+        // Order `slot.meta` reads before the closing `slot_seq` load on AArch64.
+        smpReadBarrier();
         const seq1 = @atomicLoad(u64, &slab.hdr.slot_seq[idx], .acquire);
         if (seq1 != seq0) continue;
+        if (!validateMeta(&meta)) continue;
         return .{
             .slot_idx = idx,
             .seq = seq0,
@@ -686,6 +790,8 @@ pub fn beginRead(slab: *const Sgtg2Slab) ?ReadResult {
 
 pub fn validateSeq(slab: *const Sgtg2Slab, slot_idx: u32, seq0: u64) bool {
     if (slot_idx >= SLOTS) return false;
+    // Order all prior payload reads before the closing `slot_seq` load on AArch64.
+    smpReadBarrier();
     const seq1 = @atomicLoad(u64, &slab.hdr.slot_seq[slot_idx], .acquire);
     return seq1 == seq0 and (seq1 & 1) == 0;
 }
@@ -1098,6 +1204,6 @@ comptime {
     if (@sizeOf(InputEvent) != 64) @compileError("InputEvent != 64");
     if (@sizeOf(InputRing) != 65536) @compileError("InputRing != 65536");
     if (@sizeOf(MsgHeader) != 16) @compileError("MsgHeader != 16");
-    if (@sizeOf(PhoneDeltaHeader) != 20) @compileError("PhoneDeltaHeader != 20");
+    if (@sizeOf(PhoneDeltaHeader) != PHONE_HEADER_LEN) @compileError("PhoneDeltaHeader != 22");
     if (@offsetOf(Sgtg2SlabHeader, "surface_id") != 128) @compileError("Sgtg2SlabHeader CL1 offset != 128");
 }
