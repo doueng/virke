@@ -54,9 +54,12 @@ pub const WireStatusReply = extern struct {
     total_tx_seq: u64,
     rejected_privacy: u64,
     recovered_dropped_batches: u64,
+    /// Ring batches factd drained but could not store: the ring head has
+    /// already moved past them, so they are lost, and this is where it shows.
+    failed_ring_batches: u64,
 };
 comptime {
-    std.debug.assert(@sizeOf(WireStatusReply) == 56);
+    std.debug.assert(@sizeOf(WireStatusReply) == 64);
 }
 
 pub const WireNotify = extern struct {
@@ -130,6 +133,25 @@ pub fn readExactSock(fd: sys.fd_t, out: []u8) WireError!void {
         switch (linux.errno(rc)) {
             .SUCCESS => {
                 if (rc == 0) return error.IoFailed;
+                done += rc;
+            },
+            .INTR => continue,
+            else => return error.IoFailed,
+        }
+    }
+}
+
+/// Like readExactSock, but EOF after `min` bytes ends the read early.
+fn readAtLeastSock(fd: sys.fd_t, out: []u8, min: usize) WireError!void {
+    var done: usize = 0;
+    while (done < out.len) {
+        const rc = linux.read(fd, out[done..].ptr, out.len - done);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) {
+                    if (done >= min) return;
+                    return error.IoFailed;
+                }
                 done += rc;
             },
             .INTR => continue,
@@ -273,8 +295,10 @@ pub fn clientStatus(sock_path: []const u8) WireError!WireStatusReply {
     const fd = try connectUnix(sock_path);
     defer sys.close(fd);
     try sendFrame(fd, .status, 0, &.{});
-    var rep: WireStatusReply = undefined;
-    try readExactSock(fd, std.mem.asBytes(&rep));
+    // A daemon built before failed_ring_batches sends the shorter reply and
+    // closes; until it restarts, a rebuilt client reads that field as 0.
+    var rep = std.mem.zeroes(WireStatusReply);
+    try readAtLeastSock(fd, std.mem.asBytes(&rep), @offsetOf(WireStatusReply, "failed_ring_batches"));
     if (rep.magic != WIRE_MAGIC) return error.BadMagic;
     if (rep.status != 0) return error.ServerError;
     return rep;

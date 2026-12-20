@@ -439,8 +439,23 @@ pub const StoreWriter = struct {
         @memcpy(key[0..ns.len], ns);
         key[ns.len] = 0;
         @memcpy(key[ns.len + 1 ..], name);
-        self.attr_keys.append(self.gpa, key) catch return error.OutOfMemory;
-        self.attr_map.put(self.gpa, key, id) catch return error.OutOfMemory;
+        // Reserve both first: a put that failed after the append would leave
+        // attr_keys owning a key the errdefer already freed.
+        self.attr_keys.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+        self.attr_map.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+        self.attr_keys.appendAssumeCapacity(key);
+        self.attr_map.putAssumeCapacity(key, id);
+    }
+
+    /// Drops the attr ids at or past `committed`: a batch that failed half way
+    /// interned them, but the header never published them, so the next batch
+    /// would hand the same id to a different attribute.
+    fn forgetAttrsFrom(self: *StoreWriter, committed: u32) void {
+        while (self.attr_keys.items.len > committed) {
+            const key = self.attr_keys.pop().?;
+            _ = self.attr_map.remove(key);
+            self.gpa.free(key);
+        }
     }
 
     fn internAttr(
@@ -587,6 +602,12 @@ pub const StoreWriter = struct {
 
         const hdr = self.hot_hdr.?;
         const map = self.hot_map.?;
+        const committed_dict = hdr.dict_count;
+        const committed_next_tx_seq = self.manifest.next_tx_seq;
+        errdefer {
+            self.forgetAttrsFrom(committed_dict);
+            self.manifest.next_tx_seq = committed_next_tx_seq;
+        }
         const tlog_base: [*]fmt.Datom = @ptrCast(@alignCast(map.ptr + @as(usize, @intCast(hdr.tlog_off))));
         const arena_base: [*]u8 = map.ptr + @as(usize, @intCast(hdr.arena_off));
         const dict_slots: [*]fmt.DictSlot = @ptrCast(@alignCast(map.ptr + @as(usize, @intCast(hdr.dict_off))));
@@ -761,7 +782,7 @@ pub const StoreWriter = struct {
     pub fn sealCurrentHot(self: *StoreWriter) StoreError!void {
         const hdr = self.hot_hdr.?;
         if (hdr.datom_count == 0) return;
-        if (self.manifest.seg_count >= fmt.MAX_MANIFEST_SEGS) return error.TooManySegments;
+        if (self.manifest.seg_count >= fmt.MAX_MANIFEST_SEGS) try self.makeRoomInManifest();
 
         const map = self.hot_map.?;
         const n: usize = @intCast(hdr.datom_count);
@@ -1146,7 +1167,194 @@ pub const StoreWriter = struct {
         }
         return pruned;
     }
+
+    /// Rolls the sealed segments of each finished UTC day (by `max_tx_ns`) up
+    /// into one segment. The writer seals hourly and keeps 90 days, about 2160
+    /// segments, while a manifest slot is one page that holds MAX_MANIFEST_SEGS;
+    /// a day per segment keeps that near 90 plus today's. Returns how many
+    /// manifest entries it freed.
+    pub fn compactFinishedDays(self: *StoreWriter, now_ns: i64) StoreError!usize {
+        const today = @divFloor(now_ns, ns_per_day);
+        var freed: usize = 0;
+        var start: usize = 0;
+        while (start < self.manifest.seg_count) {
+            const day = @divFloor(self.manifest.segments[start].max_tx_ns, ns_per_day);
+            var end = start + 1;
+            while (end < self.manifest.seg_count and
+                @divFloor(self.manifest.segments[end].max_tx_ns, ns_per_day) == day) : (end += 1)
+            {}
+            if (day < today and end - start >= 2) {
+                try self.mergeSegments(start, end);
+                freed += end - start - 1;
+                start += 1;
+            } else {
+                start = end;
+            }
+        }
+        return freed;
+    }
+
+    /// Frees at least one manifest entry so a seal never fails on a full
+    /// manifest. Day roll-ups come first; when every segment belongs to one
+    /// day (forced seals, bursts that fill hot segments), it merges the
+    /// adjacent pair spanning the fewest tx_seqs, so repeated calls stay
+    /// balanced instead of rewriting one ever-growing segment.
+    fn makeRoomInManifest(self: *StoreWriter) StoreError!void {
+        if (try self.compactFinishedDays(@intCast(sys.nanoTimestamp())) > 0) return;
+        const segs = self.manifest.segments[0..self.manifest.seg_count];
+        if (segs.len < 2) return error.TooManySegments;
+        var best: usize = 0;
+        var best_span: u64 = std.math.maxInt(u64);
+        for (0..segs.len - 1) |i| {
+            const span = segs[i + 1].max_tx_seq -| segs[i].min_tx_seq;
+            if (span < best_span) {
+                best_span = span;
+                best = i;
+            }
+        }
+        try self.mergeSegments(best, best + 2);
+    }
+
+    /// Replaces manifest entries [start, end) with one sealed segment holding
+    /// all their datoms. Dict ids are per segment, so attr ids and interned
+    /// keyword values are remapped onto a merged dict, and leaf/blob bytes are
+    /// copied into a fresh arena. writeSealedFile puts the T-log in time
+    /// order, so merging also upgrades segments sealed before the time flag.
+    fn mergeSegments(self: *StoreWriter, start: usize, end: usize) StoreError!void {
+        std.debug.assert(end > start + 1 and end <= self.manifest.seg_count);
+        const gpa = self.gpa;
+
+        var tlog: std.ArrayListUnmanaged(fmt.Datom) = .empty;
+        defer tlog.deinit(gpa);
+        var arena: std.ArrayListUnmanaged(u8) = .empty;
+        defer arena.deinit(gpa);
+        var dict: std.ArrayListUnmanaged(fmt.DictSlot) = .empty;
+        defer dict.deinit(gpa);
+        var ids: std.StringHashMapUnmanaged(u32) = .{};
+        defer ids.deinit(gpa);
+        var id_keys: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (id_keys.items) |k| gpa.free(k);
+            id_keys.deinit(gpa);
+        }
+        var remap: std.ArrayListUnmanaged(u32) = .empty;
+        defer remap.deinit(gpa);
+
+        var min_ns: i64 = std.math.maxInt(i64);
+        var max_ns: i64 = std.math.minInt(i64);
+        var min_seq: u64 = std.math.maxInt(u64);
+        var max_seq: u64 = 0;
+
+        for (self.manifest.segments[start..end]) |entry| {
+            var pbuf: [sys.max_path_bytes]u8 = undefined;
+            const path = try formatSegPath(&pbuf, self.dir, entry.seg_id, "sealed");
+            const fd = sys.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return error.OpenFailed;
+            const st = sys.fstat(fd) catch {
+                sys.close(fd);
+                return error.OpenFailed;
+            };
+            const len: usize = @intCast(st.size);
+            const rc = linux.mmap(null, len, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0);
+            sys.close(fd);
+            if (isErr(rc)) return error.MmapFailed;
+            const base: [*]align(fmt.PAGE_SIZE) u8 = @ptrFromInt(rc);
+            defer _ = linux.munmap(base, len);
+
+            const shdr: *const fmt.SegmentHeader = @ptrCast(base);
+            if (len < fmt.PAGE_SIZE or shdr.state != fmt.SEG_STATE_SEALED) return error.CorruptSegment;
+            const s_tlog: []const fmt.Datom = @as([*]const fmt.Datom, @ptrCast(@alignCast(base + @as(usize, @intCast(shdr.tlog_off)))))[0..@intCast(shdr.datom_count)];
+            const s_arena: []const u8 = (base + @as(usize, @intCast(shdr.arena_off)))[0..@intCast(shdr.arena_used)];
+            const s_dict: []const fmt.DictSlot = @as([*]const fmt.DictSlot, @ptrCast(@alignCast(base + @as(usize, @intCast(shdr.dict_off)))))[0..shdr.dict_count];
+
+            remap.clearRetainingCapacity();
+            for (s_dict) |ds| {
+                const s_len = @as(usize, ds.ns_len) + ds.name_len;
+                if (@as(usize, ds.str_off) + s_len > s_arena.len) return error.CorruptSegment;
+                const bytes = s_arena[ds.str_off .. ds.str_off + s_len];
+                // Key on ns + NUL + name: ns "a" name "bc" and ns "ab" name "c" share bytes.
+                const key = gpa.alloc(u8, s_len + 1) catch return error.OutOfMemory;
+                @memcpy(key[0..ds.ns_len], bytes[0..ds.ns_len]);
+                key[ds.ns_len] = 0;
+                @memcpy(key[ds.ns_len + 1 ..], bytes[ds.ns_len..]);
+                if (ids.get(key)) |id| {
+                    gpa.free(key);
+                    remap.append(gpa, id) catch return error.OutOfMemory;
+                    continue;
+                }
+                id_keys.append(gpa, key) catch {
+                    gpa.free(key);
+                    return error.OutOfMemory;
+                };
+                const id: u32 = @intCast(dict.items.len);
+                ids.put(gpa, key, id) catch return error.OutOfMemory;
+                const off = try appendAligned(gpa, &arena, bytes);
+                dict.append(gpa, .{ .str_off = @intCast(off), .ns_len = ds.ns_len, .name_len = ds.name_len }) catch return error.OutOfMemory;
+                remap.append(gpa, id) catch return error.OutOfMemory;
+            }
+
+            for (s_tlog) |d0| {
+                var d = d0;
+                d.attr_id = if (d.attr_id < remap.items.len) remap.items[d.attr_id] else std.math.maxInt(u32);
+                switch (d.val_kind) {
+                    // Readers resolve a keyword value through the segment dict;
+                    // an id past this segment's dict already read as nil, so keep it nil.
+                    .kw_id => d.val_raw = if (d.val_raw < remap.items.len) remap.items[@intCast(d.val_raw)] else std.math.maxInt(u32),
+                    .snabb_leaf, .flat_blob => {
+                        const off: usize = @intCast(d.val_raw);
+                        const vlen: usize = d.val_len;
+                        if (off + vlen > s_arena.len) return error.CorruptSegment;
+                        d.val_raw = try appendAligned(gpa, &arena, s_arena[off .. off + vlen]);
+                    },
+                    .snabb_imm, .f64_inline, .entity_ref => {},
+                }
+                tlog.append(gpa, d) catch return error.OutOfMemory;
+            }
+            min_ns = @min(min_ns, shdr.min_tx_ns);
+            max_ns = @max(max_ns, shdr.max_tx_ns);
+            min_seq = @min(min_seq, shdr.min_tx_seq);
+            max_seq = @max(max_seq, shdr.max_tx_seq);
+        }
+
+        const new_id = self.manifest.next_seg_id;
+        self.manifest.next_seg_id += 1;
+        try self.writeSealedFile(new_id, tlog.items, arena.items, dict.items, min_ns, max_ns, min_seq, max_seq);
+
+        var old_ids: [fmt.MAX_MANIFEST_SEGS]u64 = undefined;
+        const removed = end - start;
+        for (self.manifest.segments[start..end], 0..) |e, i| old_ids[i] = e.seg_id;
+        self.manifest.segments[start] = .{
+            .seg_id = new_id,
+            .min_tx_ns = min_ns,
+            .max_tx_ns = max_ns,
+            .min_tx_seq = min_seq,
+            .max_tx_seq = max_seq,
+        };
+        const count = self.manifest.seg_count;
+        std.mem.copyForwards(fmt.ManifestSegEntry, self.manifest.segments[start + 1 .. count - removed + 1], self.manifest.segments[end..count]);
+        @memset(self.manifest.segments[count - removed + 1 .. count], std.mem.zeroes(fmt.ManifestSegEntry));
+        self.manifest.seg_count = @intCast(count - removed + 1);
+        try self.persistManifest();
+
+        for (old_ids[0..removed]) |sid| {
+            var ubuf: [sys.max_path_bytes]u8 = undefined;
+            const upath = formatSegPath(&ubuf, self.dir, sid, "sealed") catch continue;
+            sys.unlink(upath) catch {};
+        }
+    }
 };
+
+const ns_per_day: i64 = 86400 * std.time.ns_per_s;
+
+/// Appends `bytes` at the next 8-aligned offset (leaf headers are read through
+/// aligned pointers) and returns that offset.
+fn appendAligned(gpa: std.mem.Allocator, arena: *std.ArrayListUnmanaged(u8), bytes: []const u8) StoreError!u64 {
+    const old_len = arena.items.len;
+    const off = fmt.align8(old_len);
+    arena.resize(gpa, off) catch return error.OutOfMemory;
+    @memset(arena.items[old_len..off], 0);
+    arena.appendSlice(gpa, bytes) catch return error.OutOfMemory;
+    return off;
+}
 
 fn tlogLess(_: void, a: fmt.Datom, b: fmt.Datom) bool {
     if (a.tx_ns != b.tx_ns) return a.tx_ns < b.tx_ns;

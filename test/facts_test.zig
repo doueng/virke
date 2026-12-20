@@ -733,3 +733,434 @@ test "PBT: scanTimeRange returns exactly the datoms in [since, until] over hot a
     try std.testing.expect(reach_nonempty_hit > 0);
     try std.testing.expect(reach_legacy_out_of_order > 0);
 }
+
+// Property: compaction and the manifest cap never change what a reader sees.
+// Oracle: a model list of every datom the writer acknowledged. Each case draws
+// its own policy (swarm): value kinds, attr and entity pools, how many
+// segments (a boundary menu around MAX_MANIFEST_SEGS), how far time jumps
+// between batches, and whether poison batches (that fail half way after
+// interning a new attr) appear. After building, the store is read back
+// through the reader and compared with the model, then a day roll-up runs at
+// a drawn `now` and the comparison repeats. Replay one case by setting
+// `compact_replay_seed` to the seed a failure prints.
+const compact_replay_seed: ?u64 = null;
+const compact_cases: usize = 48;
+
+const Kind = enum { imm, str, long, dbl, kw, blob };
+
+const ModelDatom = struct {
+    tx_seq: u64,
+    tx_ns: i64,
+    entity: u64,
+    attr: u8,
+    op: fmt.OpKind,
+    kind: Kind,
+    int: i64 = 0,
+    float: f64 = 0,
+    bytes: []const u8 = &.{},
+    kw: u8 = 0,
+};
+
+const CompactReach = struct {
+    hit_cap: usize = 0,
+    merged_days: usize = 0,
+    poison: usize = 0,
+    kw_across_segments: usize = 0,
+};
+
+fn attrName(buf: *[16]u8, i: u8) []const u8 {
+    return std.fmt.bufPrint(buf, "attr-{d}", .{i}) catch unreachable;
+}
+
+fn kwName(buf: *[16]u8, i: u8) []const u8 {
+    return std.fmt.bufPrint(buf, "kw-{d}", .{i}) catch unreachable;
+}
+
+fn unlinkStore(dir: []const u8, max_id: u64) void {
+    var pbuf: [512]u8 = undefined;
+    for ([_][]const u8{ "manifest.bin", "factd.lock" }) |f| {
+        if (std.fmt.bufPrintSentinel(&pbuf, "{s}/{s}", .{ dir, f }, 0)) |p| _ = linux.unlink(p) else |_| {}
+    }
+    var id: u64 = 1;
+    while (id <= max_id) : (id += 1) {
+        for ([_][]const u8{ "hot", "sealed", "sealed.tmp" }) |ext| {
+            if (std.fmt.bufPrintSentinel(&pbuf, "{s}/seg-{d:0>6}.{s}", .{ dir, id, ext }, 0)) |p| _ = linux.unlink(p) else |_| {}
+        }
+    }
+    if (std.fmt.bufPrintSentinel(&pbuf, "{s}", .{dir}, 0)) |p| _ = linux.rmdir(p) else |_| {}
+}
+
+const Collected = struct {
+    gpa: std.mem.Allocator,
+    items: std.ArrayListUnmanaged(ModelDatom) = .empty,
+    arena: std.heap.ArenaAllocator,
+    failed: bool = false,
+
+    fn cb(self: *Collected, rd: reader.ResolvedDatom) bool {
+        const d = rd.datom;
+        const an = rd.attrName() orelse {
+            self.failed = true;
+            return false;
+        };
+        var m = ModelDatom{
+            .tx_seq = d.tx_seq,
+            .tx_ns = d.tx_ns,
+            .entity = d.entity,
+            .attr = std.fmt.parseInt(u8, an.name["attr-".len..], 10) catch 255,
+            .op = d.op,
+            .kind = .imm,
+        };
+        if (!std.mem.eql(u8, an.ns, "prop")) m.attr = 255;
+        switch (d.val_kind) {
+            .snabb_imm => {
+                m.kind = .imm;
+                m.int = rd.intVal() orelse 0;
+            },
+            .snabb_leaf => {
+                if (rd.strBytes()) |s| {
+                    m.kind = .str;
+                    m.bytes = self.arena.allocator().dupe(u8, s) catch return false;
+                } else if (rd.floatVal()) |f| {
+                    m.kind = .dbl;
+                    m.float = f;
+                } else {
+                    m.kind = .long;
+                    m.int = rd.intVal() orelse 0;
+                }
+            },
+            .kw_id => {
+                m.kind = .kw;
+                const kn = rd.seg.attrName(@intCast(d.val_raw)) orelse {
+                    self.failed = true;
+                    return false;
+                };
+                m.kw = if (std.mem.eql(u8, kn.ns, "kwns")) std.fmt.parseInt(u8, kn.name["kw-".len..], 10) catch 255 else 255;
+            },
+            .flat_blob => {
+                m.kind = .blob;
+                m.bytes = self.arena.allocator().dupe(u8, rd.flatBlob() orelse &.{}) catch return false;
+            },
+            else => self.failed = true,
+        }
+        self.items.append(self.gpa, m) catch return false;
+        return true;
+    }
+};
+
+fn modelLess(_: void, a: ModelDatom, b: ModelDatom) bool {
+    return a.tx_seq < b.tx_seq;
+}
+
+fn expectSameDatom(want: ModelDatom, got: ModelDatom) !void {
+    try std.testing.expectEqual(want.tx_seq, got.tx_seq);
+    try std.testing.expectEqual(want.tx_ns, got.tx_ns);
+    try std.testing.expectEqual(want.entity, got.entity);
+    try std.testing.expectEqual(want.attr, got.attr);
+    try std.testing.expectEqual(want.op, got.op);
+    try std.testing.expectEqual(want.kind, got.kind);
+    switch (want.kind) {
+        .imm, .long => try std.testing.expectEqual(want.int, got.int),
+        .dbl => try std.testing.expectEqual(want.float, got.float),
+        .str, .blob => try std.testing.expectEqualSlices(u8, want.bytes, got.bytes),
+        .kw => try std.testing.expectEqual(want.kw, got.kw),
+    }
+}
+
+/// Every read the reader offers agrees with the model: the full T-log, a
+/// drawn time window, and as-of lookups for every (entity, attr).
+fn checkReads(gpa: std.mem.Allocator, dir: []const u8, model: []const ModelDatom, rng: std.Random, n_ent: u8, n_attr: u8) !void {
+    var rd = try reader.StoreReader.open(gpa, dir);
+    defer rd.close();
+    try std.testing.expectEqual(@as(u64, model.len), rd.totalDatoms());
+
+    var col = Collected{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer {
+        col.items.deinit(gpa);
+        col.arena.deinit();
+    }
+    rd.scanTimeRange(std.math.minInt(i64), std.math.maxInt(i64), null, null, &col, Collected.cb);
+    try std.testing.expect(!col.failed);
+    std.mem.sort(ModelDatom, col.items.items, {}, modelLess);
+    try std.testing.expectEqual(model.len, col.items.items.len);
+    for (model, col.items.items) |w, g| try expectSameDatom(w, g);
+
+    if (model.len > 0) {
+        const lo_i = rng.uintLessThan(usize, model.len);
+        const hi_i = lo_i + rng.uintLessThan(usize, model.len - lo_i);
+        const lo = model[lo_i].tx_ns;
+        const hi = model[hi_i].tx_ns;
+        var win = Collected{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa) };
+        defer {
+            win.items.deinit(gpa);
+            win.arena.deinit();
+        }
+        rd.scanTimeRange(lo, hi, null, null, &win, Collected.cb);
+        var want: usize = 0;
+        for (model) |m| {
+            if (m.tx_ns >= lo and m.tx_ns <= hi) want += 1;
+        }
+        try std.testing.expectEqual(want, win.items.items.len);
+    }
+
+    const probes = [_]i64{ std.math.minInt(i64) + 1, if (model.len > 0) model[model.len / 2].tx_ns else 0, std.math.maxInt(i64) };
+    var nbuf: [16]u8 = undefined;
+    for (0..n_ent) |e| {
+        for (0..n_attr) |a| {
+            for (probes) |as_of| {
+                var best: ?ModelDatom = null;
+                for (model) |m| {
+                    if (m.entity == e + 1 and m.attr == a and m.tx_ns <= as_of) best = m;
+                }
+                const got = rd.latestAttrAsOf(@intCast(e + 1), "prop", attrName(&nbuf, @intCast(a)), as_of);
+                if (best == null or best.?.op == .retract) {
+                    try std.testing.expect(got == null);
+                } else {
+                    const g = got orelse return error.TestExpectedEqual;
+                    try std.testing.expectEqual(best.?.tx_seq, g.datom.tx_seq);
+                }
+            }
+        }
+    }
+}
+
+fn runCompactCase(gpa: std.mem.Allocator, seed: u64, reach: *CompactReach) !void {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+
+    var dbuf: [256]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dbuf, "/tmp/virke-facts-test-compact-{x}", .{seed ^ @as(u64, @bitCast(@as(i64, @intCast(linux.getpid()))))});
+    try ring.ensureDir0700(dir);
+
+    const cfg = store.StoreConfig{
+        .hot_max_datoms = 64,
+        .hot_max_arena = 16 * 1024,
+        .hot_max_dict = 32,
+        .hot_max_batches = 16,
+        .fsync_enabled = false,
+    };
+    var w = try store.StoreWriter.open(gpa, dir, cfg);
+    var closed = false;
+    defer {
+        const max_id = w.manifest.next_seg_id;
+        if (!closed) w.close();
+        unlinkStore(dir, max_id);
+    }
+
+    const kinds_mask: u8 = 1 + rng.uintLessThan(u8, 63);
+    const n_attr: u8 = 1 + rng.uintLessThan(u8, 8);
+    const n_ent: u8 = 1 + rng.uintLessThan(u8, 6);
+    const n_kw: u8 = 1 + rng.uintLessThan(u8, 6);
+    const cap = fmt.MAX_MANIFEST_SEGS;
+    const seg_menu = [_]usize{ 0, 1, 2, 3, 24, 60, cap - 1, cap, cap + 1, cap + 7 };
+    const n_segs = seg_menu[rng.uintLessThan(usize, seg_menu.len)];
+    const jump_menu = [_]i64{ 0, 1, std.time.ns_per_s, 3600 * std.time.ns_per_s, 86400 * std.time.ns_per_s };
+    const max_jump = jump_menu[rng.uintLessThan(usize, jump_menu.len)];
+    const poison_rate: u8 = if (rng.boolean()) 0 else 1 + rng.uintLessThan(u8, 4);
+    const seal_last = rng.boolean();
+
+    var model: std.ArrayListUnmanaged(ModelDatom) = .empty;
+    defer model.deinit(gpa);
+    var payloads = std.heap.ArenaAllocator.init(gpa);
+    defer payloads.deinit();
+    var kw_segs: [8]u64 = @splat(0);
+
+    var now: i64 = @as(i64, 1_700_000_000) * std.time.ns_per_s + rng.int(i32);
+    var anbuf: [16]u8 = undefined;
+    var kwbuf: [16]u8 = undefined;
+    var poison_buf: [20 * 1024]u8 = @splat('p');
+
+    for (0..n_segs) |si| {
+        const per = 1 + rng.uintLessThan(usize, 6);
+        var items: [6]store.InputDatom = undefined;
+        var pending: [6]ModelDatom = undefined;
+        // A late producer: a ring drained after the seal, so this segment
+        // starts before the previous one ended.
+        const late = max_jump > 0 and rng.uintLessThan(u8, 3) == 0;
+        for (0..per) |i| {
+            if (max_jump > 0) now += rng.intRangeAtMost(i64, 0, max_jump);
+            var kind: Kind = @fromBackingInt(@intCast(rng.uintLessThan(u8, 6)));
+            while ((kinds_mask >> @backingInt(kind)) & 1 == 0) kind = @fromBackingInt(@intCast((@backingInt(kind) + 1) % 6));
+            const a = rng.uintLessThan(u8, n_attr);
+            const e: u64 = 1 + rng.uintLessThan(u8, n_ent);
+            const op: fmt.OpKind = if (rng.uintLessThan(u8, 8) == 0) .retract else .assert;
+            const tx = if (i == 0 and late) now - rng.intRangeAtMost(i64, 1, max_jump) else now;
+            var m = ModelDatom{ .tx_seq = 0, .tx_ns = tx, .entity = e, .attr = a, .op = op, .kind = kind };
+            var it = store.InputDatom{ .tx_ns = tx, .entity = e, .attr_ns = "prop", .attr_name = attrName(&anbuf, a), .val_kind = .snabb_imm, .op = op };
+            it.attr_name = try payloads.allocator().dupe(u8, it.attr_name);
+            switch (kind) {
+                .imm => {
+                    m.int = rng.intRangeAtMost(i64, -1000, 1000);
+                    it.val_raw = fmt.snabbMakeFix(m.int);
+                },
+                .str, .blob => {
+                    const len = rng.uintLessThan(usize, 40);
+                    const b = try payloads.allocator().alloc(u8, len);
+                    rng.bytes(b);
+                    if (kind == .str) {
+                        for (b) |*c| c.* = 'a' + c.* % 26;
+                    }
+                    m.bytes = b;
+                    it.payload = b;
+                    it.val_kind = if (kind == .str) .snabb_leaf else .flat_blob;
+                    if (kind == .str) it.val_raw = fmt.SNABB_TAG_STRING;
+                },
+                .long, .dbl => {
+                    const b = try payloads.allocator().alloc(u8, 8);
+                    if (kind == .long) {
+                        m.int = rng.int(i64);
+                        std.mem.writeInt(i64, b[0..8], m.int, .little);
+                        it.val_raw = fmt.SNABB_TAG_LONG;
+                    } else {
+                        m.float = @as(f64, @floatFromInt(rng.int(i32))) / 7.0;
+                        std.mem.writeInt(u64, b[0..8], @bitCast(m.float), .little);
+                        it.val_raw = fmt.SNABB_TAG_DOUBLE;
+                    }
+                    it.payload = b;
+                    it.val_kind = .snabb_leaf;
+                },
+                .kw => {
+                    m.kw = rng.uintLessThan(u8, n_kw);
+                    const name = kwName(&kwbuf, m.kw);
+                    const b = try payloads.allocator().alloc(u8, 5 + name.len);
+                    @memcpy(b[0..4], "kwns");
+                    b[4] = 0;
+                    @memcpy(b[5..], name);
+                    it.payload = b;
+                    it.val_kind = .kw_id;
+                    if (kw_segs[m.kw] != 0 and kw_segs[m.kw] != si + 1) reach.kw_across_segments += 1;
+                    kw_segs[m.kw] = si + 1;
+                },
+            }
+            items[i] = it;
+            pending[i] = m;
+        }
+
+        if (poison_rate > 0 and rng.uintLessThan(u8, 4) < poison_rate) {
+            // A fresh attr interned first, then a leaf no hot segment can hold:
+            // the batch must fail and leave no trace, including its attr id.
+            var pname: [16]u8 = undefined;
+            const pn = try std.fmt.bufPrint(&pname, "poison-{d}", .{si});
+            const bad = [_]store.InputDatom{
+                .{ .tx_ns = now, .entity = 1, .attr_ns = "prop", .attr_name = pn, .val_kind = .snabb_imm, .val_raw = fmt.snabbMakeFix(1) },
+                .{ .tx_ns = now, .entity = 1, .attr_ns = "prop", .attr_name = "attr-0", .val_kind = .flat_blob, .payload = &poison_buf },
+            };
+            try std.testing.expectError(error.SegmentFull, w.appendBatch(&bad, false));
+            reach.poison += 1;
+        }
+
+        const before = w.manifest.next_tx_seq;
+        const last = try w.appendBatch(items[0..per], false);
+        try std.testing.expectEqual(before + per - 1, last);
+        for (pending[0..per], 0..) |*m, i| {
+            m.tx_seq = before + i;
+            try model.append(gpa, m.*);
+        }
+
+        if (si + 1 < n_segs or seal_last) {
+            if (w.manifest.seg_count == cap) reach.hit_cap += 1;
+            try w.sealCurrentHot();
+            try std.testing.expect(w.manifest.seg_count <= cap);
+        }
+    }
+
+    try checkReads(gpa, dir, model.items, rng, n_ent, n_attr);
+
+    const now_menu = [_]i64{ std.math.minInt(i64) / 2, now, now + 86400 * std.time.ns_per_s, std.math.maxInt(i64) / 2 };
+    const roll_at = now_menu[rng.uintLessThan(usize, now_menu.len)];
+    const freed = try w.compactFinishedDays(roll_at);
+    if (freed > 0) reach.merged_days += 1;
+    const today = @divFloor(roll_at, 86400 * std.time.ns_per_s);
+    const segs = w.manifest.segments[0..w.manifest.seg_count];
+    for (segs[0..segs.len -| 1], segs[@min(1, segs.len)..]) |a, b| {
+        const da = @divFloor(a.max_tx_ns, 86400 * std.time.ns_per_s);
+        const db = @divFloor(b.max_tx_ns, 86400 * std.time.ns_per_s);
+        try std.testing.expect(!(da == db and da < today));
+    }
+    try checkReads(gpa, dir, model.items, rng, n_ent, n_attr);
+
+    // The merged files must survive a writer restart (manifest + recovery path).
+    w.close();
+    closed = true;
+    w = try store.StoreWriter.open(gpa, dir, cfg);
+    closed = false;
+    try checkReads(gpa, dir, model.items, rng, n_ent, n_attr);
+}
+
+test "property: compaction and the manifest cap preserve every read" {
+    const gpa = std.testing.allocator;
+    var reach = CompactReach{};
+    if (compact_replay_seed) |seed| return runCompactCase(gpa, seed, &reach);
+    var rnd: [8]u8 = undefined;
+    _ = linux.getrandom(&rnd, rnd.len, 0);
+    const base = std.mem.readInt(u64, &rnd, .little);
+    for (0..compact_cases) |i| {
+        const seed = base +% i;
+        runCompactCase(gpa, seed, &reach) catch |e| {
+            std.debug.print("compaction property failed: set compact_replay_seed = 0x{x}\n", .{seed});
+            return e;
+        };
+    }
+    // Reach: a green run must have exercised the paths the property is about.
+    try std.testing.expect(reach.hit_cap > 0);
+    try std.testing.expect(reach.merged_days > 0);
+    try std.testing.expect(reach.poison > 0);
+    try std.testing.expect(reach.kw_across_segments > 0);
+}
+
+// Real Unix socket, real client: every reply length an old (56-byte) or new
+// (64-byte) daemon could send, plus every short one. Old daemons read as
+// failed_ring_batches = 0, so a rebuilt client works until factd restarts.
+test "clientStatus reads old short and new full status replies" {
+    var dbuf: [256]u8 = undefined;
+    const dir = try makeTempDir(&dbuf, "status-compat");
+    defer cleanupDir(dir);
+    var sbuf: [300]u8 = undefined;
+    const sock = try std.fmt.bufPrint(&sbuf, "{s}/factd.sock", .{dir});
+    var szbuf: [300]u8 = undefined;
+    const sockz = try std.fmt.bufPrintSentinel(&szbuf, "{s}", .{sock}, 0);
+    defer _ = linux.unlink(sockz);
+
+    const full = wire.WireStatusReply{
+        .magic = wire.WIRE_MAGIC,
+        .status = 0,
+        .manifest_gen = 7,
+        .sealed_count = 3,
+        .hot_datoms = 11,
+        .total_tx_seq = 42,
+        .rejected_privacy = 5,
+        .recovered_dropped_batches = 2,
+        .failed_ring_batches = 9,
+    };
+    const old_len = @offsetOf(wire.WireStatusReply, "failed_ring_batches");
+
+    const lfd: i32 = @intCast(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0));
+    defer _ = linux.close(lfd);
+    const addr = try wire.makeUnixAddr(sock);
+    try std.testing.expectEqual(@as(usize, 0), linux.bind(lfd, @ptrCast(&addr), @sizeOf(@TypeOf(addr))));
+    try std.testing.expectEqual(@as(usize, 0), linux.listen(lfd, 4));
+
+    const Server = struct {
+        fn run(fd: i32, reply: []const u8) void {
+            const cfd: i32 = @intCast(linux.accept(fd, null, null));
+            defer _ = linux.close(cfd);
+            var hdr: [@sizeOf(wire.WireHeader)]u8 = undefined;
+            wire.readExactSock(cfd, &hdr) catch return;
+            wire.writeAllSock(cfd, reply) catch {};
+        }
+    };
+
+    var n: usize = 0;
+    while (n <= @sizeOf(wire.WireStatusReply)) : (n += 1) {
+        const t = try std.Thread.spawn(.{}, Server.run, .{ lfd, std.mem.asBytes(&full)[0..n] });
+        const got = wire.clientStatus(sock);
+        t.join();
+        if (n < old_len) {
+            try std.testing.expectError(error.IoFailed, got);
+            continue;
+        }
+        const rep = try got;
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&full)[0..old_len], std.mem.asBytes(&rep)[0..old_len]);
+        if (n == old_len) try std.testing.expectEqual(@as(u64, 0), rep.failed_ring_batches);
+        if (n == @sizeOf(wire.WireStatusReply)) try std.testing.expectEqual(full, rep);
+    }
+}
