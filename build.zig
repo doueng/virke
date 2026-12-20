@@ -184,6 +184,10 @@ pub const BenchOptions = struct {
     /// Binaries whose size bench records as metric size/<name>, so the
     /// perf gate catches a binary that grew.
     sizes: []const Size = &.{},
+    /// The alloc module the harness counts with, when an import already
+    /// uses one (sim imports alloc): a file belongs to one module, so the
+    /// harness shares it. Null builds one in `optimize`.
+    alloc: ?*std.Build.Module = null,
 
     pub const Size = struct { name: []const u8, artifact: *std.Build.Step.Compile };
 };
@@ -208,6 +212,7 @@ pub fn benchSteps(b: *std.Build, virke: *std.Build.Dependency, o: BenchOptions) 
         .link_libc = o.link_libc,
         .baseline = o.baseline,
         .sizes = o.sizes,
+        .alloc = o.alloc,
     });
 }
 
@@ -222,6 +227,7 @@ const BenchWith = struct {
     link_libc: ?bool = null,
     baseline: []const u8 = "bench/baseline.json",
     sizes: []const BenchOptions.Size = &.{},
+    alloc: ?*std.Build.Module = null,
 };
 
 fn benchStepsWith(b: *std.Build, o: BenchWith) void {
@@ -235,8 +241,10 @@ fn benchStepsWith(b: *std.Build, o: BenchWith) void {
         .link_libc = o.link_libc,
     };
     var mo = opts;
-    mo.root_source_file = o.src.path(b, "alloc.zig");
-    const alloc_mod = b.createModule(mo);
+    const alloc_mod = o.alloc orelse blk: {
+        mo.root_source_file = o.src.path(b, "alloc.zig");
+        break :blk b.createModule(mo);
+    };
     mo.root_source_file = o.src.path(b, "perf.zig");
     const perf_mod = b.createModule(mo);
     mo.root_source_file = o.src.path(b, "bench.zig");
