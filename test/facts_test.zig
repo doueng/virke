@@ -383,3 +383,353 @@ test "wire batch encode/decode round-trip" {
     try std.testing.expectEqualStrings("psi-some-ms", decoded[0].attr_name);
     try std.testing.expectEqualStrings("kaj", decoded[1].payload);
 }
+
+// Seeds: VIRKE_PBT_SEED=<n> replays one; the seed in use is printed on failure.
+
+const sys = @import("sys");
+
+fn pbtSeed() u64 {
+    if (sys.getenv("VIRKE_PBT_SEED")) |s| return std.fmt.parseInt(u64, s, 0) catch 0;
+    var rnd: [8]u8 = undefined;
+    _ = linux.getrandom(&rnd, rnd.len, 0);
+    return std.mem.readInt(u64, &rnd, .little);
+}
+
+fn pick(r: std.Random, comptime T: type, menu: []const T) T {
+    return menu[r.uintLessThan(usize, menu.len)];
+}
+
+/// Every path a producer may be handed for `name` in `dir` (base + this pid's siblings).
+fn ringCandidates(dir: []const u8, name: []const u8, out: *[9][256]u8, lens: *[9]usize) void {
+    const pid = linux.getpid();
+    for (0..9) |k| {
+        const s = (if (k == 0)
+            std.fmt.bufPrint(&out[k], "{s}/{s}.ring", .{ dir, name })
+        else if (k == 1)
+            std.fmt.bufPrint(&out[k], "{s}/{s}-{d}.ring", .{ dir, name, pid })
+        else
+            std.fmt.bufPrint(&out[k], "{s}/{s}-{d}-{d}.ring", .{ dir, name, pid, k - 1 })) catch unreachable;
+        lens[k] = s.len;
+    }
+}
+
+/// 6000 records of 72 bytes overrun the 256 KB ring when no consumer runs.
+const MAX_RECS: usize = 6000;
+
+const ProducerThread = struct {
+    r: ring.SpscRing,
+    id: u64,
+    n: usize,
+    accepted: [MAX_RECS]bool = @splat(false),
+    refused: usize = 0,
+    fn run(self: *ProducerThread) void {
+        for (0..self.n) |i| {
+            const ok = self.r.pushInt(@intCast(i), self.id, "segel", "frame-draw-us", @intCast(i), .assert);
+            self.accepted[i] = ok;
+            if (!ok) self.refused += 1;
+        }
+    }
+};
+
+const Consumer = struct {
+    rings: [9]?ring.SpscRing = @splat(null),
+    paths: *[9][256]u8,
+    lens: *[9]usize,
+    got: *[10][MAX_RECS]u8,
+    last: [10]i64 = @splat(-1),
+    out_of_order: usize = 0,
+    phantom: usize = 0,
+
+    fn onRec(c: *Consumer, rec: ring.RingRecord) void {
+        if (rec.entity == 0 or rec.entity > 10 or !fmt.snabbIsFix(rec.val_raw)) {
+            c.phantom += 1;
+            return;
+        }
+        const v = fmt.snabbGetFix(rec.val_raw);
+        const p: usize = @intCast(rec.entity - 1);
+        if (v < 0 or v >= MAX_RECS) {
+            c.phantom += 1;
+            return;
+        }
+        if (v <= c.last[p]) c.out_of_order += 1;
+        c.last[p] = v;
+        c.got[p][@intCast(v)] +|= 1;
+    }
+
+    /// One factd step: discover ring files, drain each.
+    fn step(c: *Consumer) void {
+        for (0..9) |k| {
+            if (c.rings[k] == null) {
+                c.rings[k] = ring.SpscRing.openExisting(c.paths[k][0..c.lens[k]]) catch null;
+            }
+            if (c.rings[k]) |*r| _ = r.drain(4096, c, Consumer.onRec);
+        }
+    }
+};
+
+const ConsumerThread = struct {
+    c: *Consumer,
+    stop: *std.atomic.Value(bool),
+    fn run(self: *ConsumerThread) void {
+        while (!self.stop.load(.acquire)) self.c.step();
+    }
+};
+
+test "PBT: concurrent producers of one ring name each get a ring of their own; every accepted record drains once, in order, untorn; only orphaned per-process rings are reaped" {
+    const seed = pbtSeed();
+    errdefer std.debug.print("ring PBT seed: VIRKE_PBT_SEED={d}\n", .{seed});
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+
+    var reach_shared_name: usize = 0;
+    var reach_busy: usize = 0;
+    var reach_refused: usize = 0;
+    var reach_reaped: usize = 0;
+
+    for (0..24) |case| {
+        var dbuf: [256]u8 = undefined;
+        const dir = try makeTempDir(&dbuf, "rings");
+        var paths: [9][256]u8 = undefined;
+        var lens: [9]usize = undefined;
+        ringCandidates(dir, "segel", &paths, &lens);
+        defer {
+            for (0..9) |k| sys.unlink(paths[k][0..lens[k]]) catch {};
+            var z: [257]u8 = undefined;
+            @memcpy(z[0..dir.len], dir);
+            z[dir.len] = 0;
+            _ = linux.rmdir(@ptrCast(&z));
+        }
+
+        // Boundary menu around the 1 + MAX_PID_RINGS names a process may hold.
+        // Weighted so 24 cases all but surely reach a busy name (10) and a full
+        // ring (MAX_RECS with no consumer running): seed 14547336564964333957
+        // drew neither full-ring case under uniform weights.
+        const want = pick(r, usize, &.{ 1, 2, 3, 9, 10, 10 });
+        const n = pick(r, usize, &.{ 0, 1, 64, 1500, MAX_RECS, MAX_RECS, MAX_RECS, MAX_RECS });
+        const concurrent_consumer = case % 3 == 0;
+
+        const producers = try std.testing.allocator.alloc(ProducerThread, want);
+        defer std.testing.allocator.free(producers);
+        var opened: usize = 0;
+        for (0..want) |i| {
+            if (ring.SpscRing.openOrCreate(paths[0][0..lens[0]], .segel)) |h| {
+                producers[opened] = .{ .r = h, .id = i + 1, .n = n };
+                opened += 1;
+            } else |e| {
+                try std.testing.expectEqual(error.RingBusy, e);
+                reach_busy += 1;
+            }
+        }
+        defer for (producers[0..opened]) |*p| p.r.close();
+        // Never: more claims succeed than there are names, or a name is refused early.
+        try std.testing.expectEqual(@min(want, 9), opened);
+        if (opened > 1) reach_shared_name += 1;
+        // Safety: no two producers write to the same file.
+        for (producers[0..opened], 0..) |*a, i| for (producers[i + 1 .. opened]) |*b| {
+            const sa = try sys.fstat(a.r.fd);
+            const sb = try sys.fstat(b.r.fd);
+            try std.testing.expect(sa.ino != sb.ino);
+        };
+
+        var got: [10][MAX_RECS]u8 = @splat(@splat(0));
+        var cons = Consumer{ .paths = &paths, .lens = &lens, .got = &got };
+        defer for (&cons.rings) |*o| if (o.*) |*h| h.close();
+        var stop = std.atomic.Value(bool).init(false);
+        var ct = ConsumerThread{ .c = &cons, .stop = &stop };
+        var cthread: ?std.Thread = if (concurrent_consumer) try std.Thread.spawn(.{}, ConsumerThread.run, .{&ct}) else null;
+
+        var threads: [9]std.Thread = undefined;
+        for (producers[0..opened], 0..) |*p, i| threads[i] = try std.Thread.spawn(.{}, ProducerThread.run, .{p});
+        for (threads[0..opened]) |t| t.join();
+        stop.store(true, .release);
+        if (cthread) |t| t.join();
+        cthread = null;
+        cons.step();
+        cons.step();
+
+        try std.testing.expectEqual(@as(usize, 0), cons.phantom);
+        try std.testing.expectEqual(@as(usize, 0), cons.out_of_order);
+        for (cons.rings) |o| if (o) |h| try std.testing.expectEqual(@as(u64, 0), h.tornBytes());
+        for (producers[0..opened]) |*p| {
+            if (p.refused > 0) reach_refused += 1;
+            // Every refusal is counted where factd can see it.
+            try std.testing.expectEqual(@as(u64, p.refused), p.r.droppedCount());
+            for (0..n) |i| {
+                try std.testing.expectEqual(@as(u8, if (p.accepted[i]) 1 else 0), got[p.id - 1][i]);
+            }
+        }
+
+        // Reap: close a drawn subset of producers; factd may reap only rings
+        // that are per-process, unheld and drained.
+        var closed: [9]bool = @splat(false);
+        for (producers[0..opened], 0..) |*p, i| if (r.boolean()) {
+            p.r.close();
+            closed[i] = true;
+        };
+        cons.step();
+        for (0..9) |k| {
+            const name_start = dir.len + 1;
+            const name = paths[k][name_start..lens[k]];
+            const h = if (cons.rings[k]) |*hh| hh else continue;
+            var owner_open = false;
+            for (producers[0..opened], 0..) |*p, i| {
+                if (closed[i]) continue;
+                const sp = try sys.fstat(p.r.fd);
+                const sc = try sys.fstat(h.fd);
+                if (sp.ino == sc.ino) owner_open = true;
+            }
+            const reap = ring.isPerProcessName(name) and h.reapable();
+            if (owner_open) try std.testing.expect(!reap);
+            if (reap) {
+                reach_reaped += 1;
+                try sys.unlink(paths[k][0..lens[k]]);
+                h.close();
+                cons.rings[k] = null;
+            }
+        }
+        // After a reap, a producer asking again still gets a ring the consumer finds.
+        var again = try ring.SpscRing.openOrCreate(paths[0][0..lens[0]], .segel);
+        defer again.close();
+        try std.testing.expect(again.pushInt(1, 1, "segel", "frame-draw-us", 0, .assert));
+        var seen_again = false;
+        for (0..9) |k| {
+            const st = sys.fstatat(linux.AT.FDCWD, paths[k][0..lens[k]], 0) catch continue;
+            const sa = try sys.fstat(again.fd);
+            if (st.ino == sa.ino) seen_again = true;
+        }
+        try std.testing.expect(seen_again);
+    }
+    // Reach: the generator hit sharing, the busy boundary, full rings and reaping.
+    try std.testing.expect(reach_shared_name > 0);
+    try std.testing.expect(reach_busy > 0);
+    try std.testing.expect(reach_refused > 0);
+    try std.testing.expect(reach_reaped > 0);
+}
+
+test "PBT: scanTimeRange returns exactly the datoms in [since, until] over hot and sealed segments, whatever order producers stamp tx_ns in" {
+    const seed = pbtSeed();
+    errdefer std.debug.print("tlog PBT seed: VIRKE_PBT_SEED={d}\n", .{seed});
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    const gpa = std.testing.allocator;
+
+    var reach_unsorted_sealed: usize = 0;
+    var reach_nonempty_hit: usize = 0;
+    // Segments sealed by older stores keep arrival order and no flag.
+    var reach_legacy_out_of_order: usize = 0;
+
+    for (0..40) |_| {
+        var dbuf: [256]u8 = undefined;
+        const dir = try makeTempDir(&dbuf, "tlog");
+        defer cleanupDir(dir);
+
+        const n = pick(r, usize, &.{ 0, 1, 2, 255, 256, 257, 900 });
+        // Per-case clock shape: what a monotonic producer, a wall-clock one,
+        // a test fixture and a mix of them stamp. tx_ns 0 is the store's
+        // "stamp it now" value, so the oracle cannot know it and it is not drawn.
+        const shape = r.uintLessThan(u8, 6);
+        const now: i64 = 1_766_000_000 * std.time.ns_per_s;
+        const tx = try gpa.alloc(i64, n);
+        defer gpa.free(tx);
+        const attr_b = try gpa.alloc(bool, n);
+        defer gpa.free(attr_b);
+        for (0..n) |i| {
+            const ii: i64 = @intCast(i);
+            tx[i] = switch (shape) {
+                0 => now + ii * 1000,
+                1 => now - ii * 1000,
+                2 => r.intRangeAtMost(i64, 1, 50_000) * std.time.ns_per_s,
+                3 => if (r.boolean()) now + r.intRangeAtMost(i64, 0, 3600) * std.time.ns_per_s else r.intRangeAtMost(i64, 1, 3000) * std.time.ns_per_s,
+                4 => now + r.intRangeAtMost(i64, 0, 3) * 1000,
+                else => pick(r, i64, &.{ 1, 2, 1000, now - 1, now, now + 1, std.math.maxInt(i64) - 1 }),
+            };
+            attr_b[i] = r.boolean();
+        }
+
+        const seal_p = pick(r, u32, &.{ 0, 10, 50, 100 });
+        const legacy = r.uintLessThan(u8, 3) == 0;
+        {
+            var w = try store.StoreWriter.open(gpa, dir, .{
+                .hot_max_datoms = 256,
+                .hot_max_arena = 64 * 1024,
+                .hot_max_dict = 64,
+                .hot_max_batches = 64,
+                .fsync_enabled = false,
+                .sort_tlog_at_seal = !legacy,
+            });
+            defer w.close();
+            var i: usize = 0;
+            var batch: [64]store.InputDatom = undefined;
+            while (i < n) {
+                const len = @min(n - i, 1 + r.uintLessThan(usize, 64));
+                for (0..len) |j| {
+                    batch[j] = .{
+                        .tx_ns = tx[i + j],
+                        .entity = @intCast(i + j + 1),
+                        .attr_ns = "obs",
+                        .attr_name = if (attr_b[i + j]) "load1" else "mem-avail-kb",
+                        .val_kind = .snabb_imm,
+                        .val_raw = fmt.snabbMakeFix(@intCast(i + j)),
+                    };
+                }
+                _ = try w.appendBatch(batch[0..len], false);
+                i += len;
+                if (r.uintLessThan(u32, 100) < seal_p) try w.sealCurrentHot();
+            }
+        }
+
+        var rd = try reader.StoreReader.open(gpa, dir);
+        defer rd.close();
+        for (rd.sealed.items) |*s| {
+            const tl = s.tlogSlice(s.hdr.datom_count);
+            if (legacy) {
+                try std.testing.expect((s.hdr.flags & fmt.SEG_FLAG_TLOG_TIME_SORTED) == 0);
+                for (1..tl.len) |k| {
+                    if (tl[k - 1].tx_ns > tl[k].tx_ns) {
+                        reach_legacy_out_of_order += 1;
+                        break;
+                    }
+                }
+                continue;
+            }
+            try std.testing.expect((s.hdr.flags & fmt.SEG_FLAG_TLOG_TIME_SORTED) != 0);
+            for (1..tl.len) |k| {
+                if (tl[k - 1].tx_ns > tl[k].tx_ns) return error.SealedTlogNotSorted;
+            }
+            if (shape != 0 and tl.len > 1) reach_unsorted_sealed += 1;
+        }
+
+        const seen = try gpa.alloc(u8, n + 1);
+        defer gpa.free(seen);
+        for (0..12) |_| {
+            const ends = [_]i64{ std.math.minInt(i64), 0, 1, now - 1, now, now + 1, std.math.maxInt(i64) };
+            var a = if (n > 0 and r.boolean()) tx[r.uintLessThan(usize, n)] + r.intRangeAtMost(i64, -1, 1) else pick(r, i64, &ends);
+            var b = if (n > 0 and r.boolean()) tx[r.uintLessThan(usize, n)] + r.intRangeAtMost(i64, -1, 1) else pick(r, i64, &ends);
+            if (a > b) std.mem.swap(i64, &a, &b);
+            const filter = r.uintLessThan(u8, 3);
+            @memset(seen, 0);
+            const Ctx = struct {
+                seen: []u8,
+                fn cb(c: *@This(), d: reader.ResolvedDatom) bool {
+                    const e: usize = @intCast(d.datom.entity);
+                    if (e < c.seen.len) c.seen[e] +|= 1;
+                    return true;
+                }
+            };
+            var ctx = Ctx{ .seen = seen };
+            const an: ?[]const u8 = if (filter == 0) null else "obs";
+            const nm: ?[]const u8 = if (filter == 0) null else if (filter == 1) "load1" else "mem-avail-kb";
+            rd.scanTimeRange(a, b, an, nm, &ctx, Ctx.cb);
+            for (0..n) |i| {
+                const in_window = tx[i] >= a and tx[i] <= b;
+                const in_attr = filter == 0 or (filter == 1) == attr_b[i];
+                const expect: u8 = if (in_window and in_attr) 1 else 0;
+                if (expect == 1) reach_nonempty_hit += 1;
+                try std.testing.expectEqual(expect, seen[i + 1]);
+            }
+        }
+    }
+    try std.testing.expect(reach_unsorted_sealed > 0);
+    try std.testing.expect(reach_nonempty_hit > 0);
+    try std.testing.expect(reach_legacy_out_of_order > 0);
+}

@@ -1,5 +1,10 @@
 //! Lock-free per-producer SPSC shared-memory ring (Tier A ingestion).
 //!
+//! Single producer is enforced, not assumed: a producer holds flock(LOCK_EX)
+//! on its ring file for as long as it has it open. Concurrent writers on one
+//! `tail` tear entries, and drain can only recover by skipping to `tail`, so
+//! a second process asking for a held name gets its own `<name>-<pid>.ring`.
+//!
 //! Layout: 16 KB header page + 256 KB power-of-2 ring buffer (272 KB total,
 //! 17 x 16 KB M1 pages, MADV_NOHUGEPAGE, mode 0600).
 //!
@@ -38,7 +43,10 @@ pub const RingHeader = extern struct {
 
     // Cache line 2: written exclusively by factd, read by producer.
     head: u64,
-    _pad_cl2: [128 - 8]u8,
+    /// Bytes drain discarded at a torn or corrupt entry. Zero while the ring
+    /// keeps one producer, so any rise means records were lost unseen.
+    torn_bytes: u64,
+    _pad_cl2: [128 - 16]u8,
 
     _rest: [fmt.PAGE_SIZE - 384]u8,
 };
@@ -87,7 +95,30 @@ pub const RingError = error{
     InvalidRing,
     PathTooLong,
     DirCreateFailed,
+    /// Every name this process may use is held by a live producer.
+    RingBusy,
 };
+
+/// How many `<name>-<pid>[-k].ring` names one process may hold for a single
+/// producer name (several handles in one process each need their own ring).
+const MAX_PID_RINGS: usize = 8;
+
+/// True for rings named `<name>-<pid>.ring` or `<name>-<pid>-<k>.ring`.
+/// Only these are reaped: a base-name ring may belong to a producer built
+/// before the lock existed, which would keep writing to an unlinked file.
+pub fn isPerProcessName(file_name: []const u8) bool {
+    if (!std.mem.endsWith(u8, file_name, ".ring")) return false;
+    const base = stripDigitGroup(file_name[0 .. file_name.len - ".ring".len]) orelse return false;
+    return base.len > 0;
+}
+
+fn stripDigitGroup(s: []const u8) ?[]const u8 {
+    const dash = std.mem.lastIndexOfScalar(u8, s, '-') orelse return null;
+    const digits = s[dash + 1 ..];
+    if (digits.len == 0) return null;
+    for (digits) |ch| if (ch < '0' or ch > '9') return null;
+    return s[0..dash];
+}
 
 fn isErr(rc: usize) bool {
     return linux.errno(rc) != .SUCCESS;
@@ -122,7 +153,35 @@ pub const SpscRing = struct {
     producer_id: u16,
     is_owner: bool,
 
+    /// Producer open: claims `path`, or a per-process sibling when another
+    /// process (or another handle in this one) already writes to `path`.
     pub fn openOrCreate(path: []const u8, producer: fmt.Producer) RingError!SpscRing {
+        if (claim(path, producer)) |r| return r else |e| if (e != error.RingBusy) return e;
+        if (!std.mem.endsWith(u8, path, ".ring")) return error.RingBusy;
+        const stem = path[0 .. path.len - ".ring".len];
+        const pid = linux.getpid();
+        var buf: [sys.max_path_bytes]u8 = undefined;
+        for (0..MAX_PID_RINGS) |k| {
+            const alt = (if (k == 0)
+                std.fmt.bufPrint(&buf, "{s}-{d}.ring", .{ stem, pid })
+            else
+                std.fmt.bufPrint(&buf, "{s}-{d}-{d}.ring", .{ stem, pid, k })) catch return error.PathTooLong;
+            if (claim(alt, producer)) |r| return r else |e| if (e != error.RingBusy) return e;
+        }
+        return error.RingBusy;
+    }
+
+    /// Opens `path` and takes its producer lock. factd may unlink a reaped ring
+    /// between our open and our lock; the lock would then guard a file nobody
+    /// drains, so the inode is checked against the path and the open retried.
+    fn claim(path: []const u8, producer: fmt.Producer) RingError!SpscRing {
+        for (0..4) |_| {
+            if (try claimOnce(path, producer)) |r| return r;
+        }
+        return error.RingBusy;
+    }
+
+    fn claimOnce(path: []const u8, producer: fmt.Producer) RingError!?SpscRing {
         if (path.len == 0 or path.len >= sys.max_path_bytes) return error.PathTooLong;
         // Ensure parent directory exists with mode 0700.
         if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| {
@@ -135,7 +194,16 @@ pub const SpscRing = struct {
         ) catch return error.OpenFailed;
         errdefer sys.close(fd);
 
+        sys.flock(fd, std.posix.LOCK.EX | std.posix.LOCK.NB) catch |e| {
+            if (e == error.Locked) return error.RingBusy;
+            return error.OpenFailed;
+        };
         const st = sys.fstat(fd) catch return error.OpenFailed;
+        const at_path = sys.fstatat(linux.AT.FDCWD, path, 0) catch null;
+        if (at_path == null or at_path.?.ino != st.ino or at_path.?.dev != st.dev) {
+            sys.close(fd);
+            return null;
+        }
         var need_init = false;
         if (st.size < @as(i64, @intCast(RING_TOTAL_SIZE))) {
             sys.ftruncate(fd, RING_TOTAL_SIZE) catch return error.TruncateFailed;
@@ -174,6 +242,24 @@ pub const SpscRing = struct {
             .producer_id = @backingInt(producer),
             .is_owner = true,
         };
+    }
+
+    /// Consumer side: true when no producer holds the ring and drain has
+    /// consumed everything in it. On true the caller holds the lock and must
+    /// unlink the path before close, so a producer racing to claim the name
+    /// sees the inode change and makes a fresh file.
+    pub fn reapable(self: *SpscRing) bool {
+        if (self.fd < 0) return false;
+        sys.flock(self.fd, std.posix.LOCK.EX | std.posix.LOCK.NB) catch return false;
+        const head = @atomicLoad(u64, &self.hdr.head, .acquire);
+        const tail = @atomicLoad(u64, &self.hdr.tail, .acquire);
+        if (head == tail) return true;
+        sys.flock(self.fd, std.posix.LOCK.UN) catch {};
+        return false;
+    }
+
+    pub inline fn tornBytes(self: *const SpscRing) u64 {
+        return @atomicLoad(u64, &self.hdr.torn_bytes, .monotonic);
     }
 
     /// Consumer-side open (factd): opens an existing ring file read/write to advance `head`.
@@ -479,7 +565,9 @@ pub const SpscRing = struct {
                 continue;
             }
             if (total_len < @sizeOf(RingMsg) or total_len > rem_to_end or head +% total_len > tail) {
-                // Corrupt or truncated ring entry: skip to tail to stay live.
+                // Corrupt or truncated ring entry: skip to tail to stay live,
+                // and count what was skipped so the loss shows up somewhere.
+                _ = @atomicRmw(u64, &self.hdr.torn_bytes, .Add, tail -% head, .monotonic);
                 head = tail;
                 @atomicStore(u64, &self.hdr.head, head, .release);
                 break;

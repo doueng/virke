@@ -638,8 +638,9 @@ pub const StoreReader = struct {
         }
     }
 
-    /// Zero-alloc T-log chronological time-range scan in [since_ns, until_ns]
-    /// (optional attribute filter). Uses binary search on segment T-logs.
+    /// Zero-alloc T-log time-range scan in [since_ns, until_ns] (optional
+    /// attribute filter). Binary search only where the segment says its
+    /// T-log is time-sorted; elsewhere every datom is tested.
     pub fn scanTimeRange(
         self: *const StoreReader,
         since_ns: i64,
@@ -656,9 +657,15 @@ pub const StoreReader = struct {
             else
                 null;
             const tlog = s.tlogSlice(s.hdr.datom_count);
-            var lo = tlogLowerBound(tlog, since_ns);
-            while (lo < tlog.len and tlog[lo].tx_ns <= until_ns) : (lo += 1) {
-                const d = tlog[lo];
+            const sorted = (s.hdr.flags & fmt.SEG_FLAG_TLOG_TIME_SORTED) != 0;
+            var i = if (sorted) tlogLowerBound(tlog, since_ns) else 0;
+            while (i < tlog.len) : (i += 1) {
+                const d = tlog[i];
+                if (d.tx_ns > until_ns) {
+                    if (sorted) break;
+                    continue;
+                }
+                if (d.tx_ns < since_ns) continue;
                 if (wanted_attr) |aid| {
                     if (d.attr_id != aid) continue;
                 }
@@ -675,10 +682,10 @@ pub const StoreReader = struct {
                 h.findAttrId(attr_ns.?, attr_name.?) orelse return
             else
                 null;
-            const tlog = h.tlogSlice(wm.datom_count);
-            var lo = tlogLowerBound(tlog, since_ns);
-            while (lo < tlog.len and tlog[lo].tx_ns <= until_ns) : (lo += 1) {
-                const d = tlog[lo];
+            // Hot T-logs are in arrival order, which producers' clocks do not
+            // follow, so the whole log is tested.
+            for (h.tlogSlice(wm.datom_count)) |d| {
+                if (d.tx_ns < since_ns or d.tx_ns > until_ns) continue;
                 if (wanted_attr) |aid| {
                     if (d.attr_id != aid) continue;
                 }

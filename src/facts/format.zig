@@ -194,7 +194,8 @@ pub const SegmentHeader = extern struct {
     max_dict: u32,
     header_crc32: u32,
     file_crc32: u32,
-    _reserved0: u32,
+    /// SEG_FLAG_* bits. Zero in segments sealed before the flags existed.
+    flags: u32,
     bloom: [BLOOM_BYTES]u8,
     zones: [MAX_ZONES]ZoneEntry,
     _page_pad: [PAGE_SIZE - 184 - BLOOM_BYTES - MAX_ZONES * @sizeOf(ZoneEntry)]u8,
@@ -202,6 +203,12 @@ pub const SegmentHeader = extern struct {
 comptime {
     std.debug.assert(@sizeOf(SegmentHeader) == PAGE_SIZE);
 }
+
+/// The T-log is ordered by (tx_ns, tx_seq), so a time range is a binary
+/// search. Producers stamp their own times and rings drain in turn, so
+/// arrival order is not time order; segments without the flag (hot ones,
+/// and ones sealed before it) must be scanned whole.
+pub const SEG_FLAG_TLOG_TIME_SORTED: u32 = 1 << 0;
 
 pub const MAX_MANIFEST_SEGS: usize = 384;
 

@@ -40,6 +40,9 @@ pub const StoreConfig = struct {
     hot_max_age_ns: i64 = 3600 * std.time.ns_per_s,
     /// Whether to fsync manifest/sealed files (true in prod, can be disabled in fast fuzz loops).
     fsync_enabled: bool = true,
+    /// false seals as older stores did (arrival order, no flag), so
+    /// tests can prove readers still answer from segments already on disk.
+    sort_tlog_at_seal: bool = true,
 };
 
 pub const InputDatom = struct {
@@ -796,7 +799,7 @@ pub const StoreWriter = struct {
     fn writeSealedFile(
         self: *StoreWriter,
         seg_id: u64,
-        tlog: []const fmt.Datom,
+        tlog_in: []const fmt.Datom,
         arena: []const u8,
         dict: []const fmt.DictSlot,
         min_tx_ns: i64,
@@ -804,7 +807,10 @@ pub const StoreWriter = struct {
         min_tx_seq: u64,
         max_tx_seq: u64,
     ) StoreError!void {
-        const n = tlog.len;
+        const n = tlog_in.len;
+        const tlog = self.gpa.dupe(fmt.Datom, tlog_in) catch return error.OutOfMemory;
+        defer self.gpa.free(tlog);
+        if (self.cfg.sort_tlog_at_seal) std.mem.sort(fmt.Datom, tlog, {}, tlogLess);
         // Build sorted EAVT and AVET index arrays.
         const eavt = self.gpa.alloc(fmt.EavtEntry, n) catch return error.OutOfMemory;
         defer self.gpa.free(eavt);
@@ -917,6 +923,7 @@ pub const StoreWriter = struct {
         hdr.eavt_fence_count = @intCast(eavt_fence_count);
         hdr.avet_fence_count = @intCast(avet_fence_count);
         hdr.zone_count = zone_count;
+        hdr.flags = if (self.cfg.sort_tlog_at_seal) fmt.SEG_FLAG_TLOG_TIME_SORTED else 0;
         hdr.file_crc32 = file_crc.final();
         hdr.bloom = bloom;
         hdr.zones = zones;
@@ -1140,6 +1147,11 @@ pub const StoreWriter = struct {
         return pruned;
     }
 };
+
+fn tlogLess(_: void, a: fmt.Datom, b: fmt.Datom) bool {
+    if (a.tx_ns != b.tx_ns) return a.tx_ns < b.tx_ns;
+    return a.tx_seq < b.tx_seq;
+}
 
 fn eavtLess(_: void, a: fmt.EavtEntry, b: fmt.EavtEntry) bool {
     if (a.entity != b.entity) return a.entity < b.entity;
