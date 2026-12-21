@@ -1,4 +1,4 @@
-//! virke-guard ROOT VIRKE_SRC [--allow-path PATH]...
+//! virke-guard ROOT VIRKE_SRC [--allow-path PATH]... [--allow-live FILE]...
 //!
 //! Fails (exit 1) when the project at ROOT reaches into another project's
 //! source instead of depending on a package:
@@ -10,6 +10,11 @@
 //!             or ".../projects/..."
 //!   copy      a .zig file that repeats most of a virke module (VIRKE_SRC)
 //!             instead of importing it
+//!   live      a string literal naming a live system path (/run, /sys/fs/bpf)
+//!             outside a path module (runtime_ctx.zig, paths.zig, or a FILE
+//!             given with --allow-live): a test or sandbox then cannot move
+//!             it, and a headless run reaches the running system's sockets
+//!             and pinned maps
 //!
 //! Build products, caches and fetched packages are skipped.
 const std = @import("std");
@@ -100,6 +105,62 @@ pub fn checkBuild(file: []const u8, text: []const u8) void {
     }
 }
 
+/// The files that may spell out live system paths: where a project resolves
+/// them (virke's runtime_ctx, or a project's own paths module).
+const live_path_modules = [_][]const u8{ "runtime_ctx.zig", "paths.zig" };
+
+/// Whether a string literal's contents name a live system path.
+pub fn isLivePath(s: []const u8) bool {
+    for ([_][]const u8{ "/run", "/sys/fs/bpf" }) |root| {
+        if (std.mem.startsWith(u8, s, root) and (s.len == root.len or s[root.len] == '/')) return true;
+    }
+    return false;
+}
+
+/// Calls `found(file, literal)` for each string literal in `text` that names a
+/// live path. Comments and character literals are skipped; a `\\` line is
+/// a literal from there to its end.
+pub fn scanLive(file: []const u8, text: []const u8, ctx: anytype, comptime found: fn (@TypeOf(ctx), []const u8, []const u8) void) void {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        var i: usize = 0;
+        while (i < line.len) : (i += 1) {
+            const c = line[i];
+            if (c == '/' and i + 1 < line.len and line[i + 1] == '/') break;
+            if (c == '\\' and i + 1 < line.len and line[i + 1] == '\\') {
+                const s = line[i + 2 ..];
+                if (isLivePath(s)) found(ctx, file, s);
+                break;
+            }
+            if (c == '\'') {
+                i += 1;
+                while (i < line.len and line[i] != '\'') : (i += 1) {
+                    if (line[i] == '\\') i += 1;
+                }
+                continue;
+            }
+            if (c != '"') continue;
+            const start = i + 1;
+            i = start;
+            while (i < line.len and line[i] != '"') : (i += 1) {
+                if (line[i] == '\\') i += 1;
+            }
+            const s = line[start..@min(i, line.len)];
+            if (isLivePath(s)) found(ctx, file, s);
+        }
+    }
+}
+
+fn liveAllowed(path: []const u8, basename: []const u8, allowed: []const []const u8) bool {
+    for (live_path_modules) |m| if (std.mem.eql(u8, basename, m)) return true;
+    for (allowed) |a| if (std.mem.eql(u8, path, a)) return true;
+    return false;
+}
+
+fn reportLive(_: void, file: []const u8, s: []const u8) void {
+    fail("live", file, "\"{s}\" is a live system path; resolve it through virke's runtime_ctx (or the project's paths.zig)", .{s});
+}
+
 /// Whether `text` repeats most of `module`'s lines.
 pub fn isCopy(module: *const Module, text: []const u8) bool {
     var hits: usize = 0;
@@ -124,12 +185,19 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const args = try init.minimal.args.toSlice(gpa);
     if (args.len < 3) {
-        std.debug.print("usage: virke-guard ROOT VIRKE_SRC [--allow-path PATH]...\n", .{});
+        std.debug.print("usage: virke-guard ROOT VIRKE_SRC [--allow-path PATH]... [--allow-live FILE]...\n", .{});
         std.process.exit(2);
     }
     var allowed: std.ArrayList([]const u8) = .empty;
+    var allowed_live: std.ArrayList([]const u8) = .empty;
     var a: usize = 3;
-    while (a + 1 < args.len and std.mem.eql(u8, args[a], "--allow-path")) : (a += 2) try allowed.append(gpa, args[a + 1]);
+    while (a + 1 < args.len) : (a += 2) {
+        if (std.mem.eql(u8, args[a], "--allow-path")) {
+            try allowed.append(gpa, args[a + 1]);
+        } else if (std.mem.eql(u8, args[a], "--allow-live")) {
+            try allowed_live.append(gpa, args[a + 1]);
+        } else break;
+    }
 
     const cwd = std.Io.Dir.cwd();
     var modules: std.ArrayList(Module) = .empty;
@@ -164,6 +232,7 @@ pub fn main(init: std.process.Init) !void {
         }
         checkImports(path, text);
         if (std.mem.eql(u8, e.basename, "build.zig")) checkBuild(path, text);
+        if (!liveAllowed(path, e.basename, allowed_live.items)) scanLive(path, text, {}, reportLive);
         for (modules.items) |*m| if (isCopy(m, text))
             fail("copy", path, "repeats virke's {s}; import virke's module instead", .{m.name});
     }
@@ -188,4 +257,77 @@ test "copy: most of a module's lines is a copy, a few shared lines are not" {
     defer m.lines.deinit(gpa);
     try std.testing.expect(isCopy(&m, "pub fn close(fd: fd_t) void {\npub fn write(fd: fd_t, bytes: []const u8) Error!usize {\n"));
     try std.testing.expect(!isCopy(&m, "pub fn close(fd: fd_t) void {\nconst other_line_here = 1234567;\n"));
+}
+
+/// Replay a failing scanLive case by setting this to the seed it printed.
+const guard_replay_seed: ?u64 = null;
+
+test "PBT: scanLive reports exactly the live-path string literals in code, not in comments or char literals" {
+    const seed = guard_replay_seed orelse blk: {
+        var seed_bytes: [8]u8 = undefined;
+        _ = std.os.linux.getrandom(&seed_bytes, 8, 0);
+        break :blk std.mem.readInt(u64, &seed_bytes, .little);
+    };
+    errdefer std.debug.print("guard PBT seed: {d} (set guard_replay_seed to replay)\n", .{seed});
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    const gpa = std.testing.allocator;
+    // Literal contents: live ones, near misses that are not live, and
+    // escapes that a naive scan would end a literal at.
+    const live = [_][]const u8{ "/run", "/run/", "/run/user/1000/x.sock", "/sys/fs/bpf", "/sys/fs/bpf/virke/map" };
+    const not_live = [_][]const u8{ "/runner", "/tmp/run/x", "run/x", "/sys/fs/bpfx", "/sys/fs", "", "a\\\"/run/b", "//run" };
+    const Found = struct {
+        list: std.ArrayList([]const u8) = .empty,
+        fn add(self: *@This(), _: []const u8, s: []const u8) void {
+            self.list.append(std.testing.allocator, s) catch @panic("oom");
+        }
+    };
+    var reach_comment_hidden: usize = 0;
+    var reach_multiline: usize = 0;
+    for (0..400) |_| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(gpa);
+        var want: std.ArrayList([]const u8) = .empty;
+        defer want.deinit(gpa);
+        const lines = r.uintLessThan(usize, 12);
+        for (0..lines) |_| {
+            const items = r.uintLessThan(usize, 5);
+            var commented = false;
+            for (0..items) |_| {
+                const is_live = r.boolean();
+                const s = if (is_live) live[r.uintLessThan(usize, live.len)] else not_live[r.uintLessThan(usize, not_live.len)];
+                switch (r.uintLessThan(u8, 6)) {
+                    0 => try text.appendSlice(gpa, " x = y / 2; "),
+                    1 => try text.appendSlice(gpa, " c = '\"'; "),
+                    2 => {
+                        try text.appendSlice(gpa, " // ");
+                        commented = true;
+                    },
+                    3 => if (!commented) {
+                        try text.appendSlice(gpa, " \\\\");
+                        try text.appendSlice(gpa, s);
+                        if (is_live) {
+                            try want.append(gpa, s);
+                            reach_multiline += 1;
+                        }
+                        break;
+                    },
+                    else => {
+                        try text.append(gpa, '"');
+                        try text.appendSlice(gpa, s);
+                        try text.append(gpa, '"');
+                        if (is_live and !commented) try want.append(gpa, s);
+                        if (is_live and commented) reach_comment_hidden += 1;
+                    },
+                }
+            }
+            try text.append(gpa, '\n');
+        }
+        var found: Found = .{};
+        defer found.list.deinit(gpa);
+        scanLive("f.zig", text.items, &found, Found.add);
+        try std.testing.expectEqual(want.items.len, found.list.items.len);
+        for (want.items, found.list.items) |w, f| try std.testing.expectEqualStrings(w, f);
+    }
+    try std.testing.expect(reach_comment_hidden > 0 and reach_multiline > 0);
 }

@@ -8,6 +8,7 @@ const sys = @import("sys");
 const fmt = @import("format.zig");
 const privacy = @import("privacy.zig");
 const ring = @import("ring.zig");
+const fsmod = @import("fs.zig");
 
 pub const StoreError = error{
     DirCreateFailed,
@@ -25,6 +26,23 @@ pub const StoreError = error{
     TooManySegments,
     PathTooLong,
     OutOfMemory,
+    /// The disk (or quota) is full. Nothing acknowledged is lost; the call
+    /// can be retried once there is room.
+    NoSpaceLeft,
+    /// Only from a simulated Fs: the simulated process died during the call.
+    Crashed,
+};
+
+/// Which clock a datom's tx_ns comes from.
+pub const TxClock = enum {
+    /// The store stamps every datom with its own wall clock, strictly
+    /// increasing across batches and restarts, so a time range is a range of
+    /// arrival. What the producer stamped is kept beside it (producer_ns).
+    server,
+    /// tx_ns is what the producer stamped (the store's clock when it stamped
+    /// 0), as stores before the server clock did. For imports and replays
+    /// whose times are history, not arrival.
+    producer,
 };
 
 pub const StoreConfig = struct {
@@ -43,6 +61,9 @@ pub const StoreConfig = struct {
     /// false seals as older stores did (arrival order, no flag), so
     /// tests can prove readers still answer from segments already on disk.
     sort_tlog_at_seal: bool = true,
+    tx_clock: TxClock = .server,
+    /// Where files live; a simulation passes its own to inject faults.
+    fs: fsmod.Fs = fsmod.real,
 };
 
 pub const InputDatom = struct {
@@ -63,43 +84,14 @@ pub const InputDatom = struct {
     flags: u32 = 0,
 };
 
-fn isErr(rc: usize) bool {
-    return linux.errno(rc) != .SUCCESS;
-}
-
-fn fdatasyncFd(fd: sys.fd_t) StoreError!void {
-    while (true) {
-        const rc = linux.fdatasync(fd);
-        switch (linux.errno(rc)) {
-            .SUCCESS => return,
-            .INTR => continue,
-            else => return error.SyncFailed,
-        }
-    }
-}
-
-fn pwriteAll(fd: sys.fd_t, bytes: []const u8, offset: u64) StoreError!void {
-    var done: usize = 0;
-    while (done < bytes.len) {
-        const rc = linux.pwrite(fd, bytes[done..].ptr, bytes.len - done, @intCast(offset + done));
-        switch (linux.errno(rc)) {
-            .SUCCESS => {
-                if (rc == 0) return error.WriteFailed;
-                done += rc;
-            },
-            .INTR => continue,
-            else => return error.WriteFailed,
-        }
-    }
-}
-
-fn writeAllFd(fd: sys.fd_t, bytes: []const u8) StoreError!void {
-    var done: usize = 0;
-    while (done < bytes.len) {
-        const n = sys.write(fd, bytes[done..]) catch return error.WriteFailed;
-        if (n == 0) return error.WriteFailed;
-        done += n;
-    }
+/// Full disk and a simulated crash keep their names; anything else is
+/// reported as the step that failed.
+fn ioErr(e: fsmod.Error, step: StoreError) StoreError {
+    return switch (e) {
+        error.NoSpaceLeft => error.NoSpaceLeft,
+        error.Crashed => error.Crashed,
+        else => step,
+    };
 }
 
 pub fn formatSegPath(buf: []u8, dir: []const u8, seg_id: u64, ext: []const u8) StoreError![]const u8 {
@@ -110,19 +102,25 @@ pub fn formatManifestPath(buf: []u8, dir: []const u8) StoreError![]const u8 {
     return std.fmt.bufPrint(buf, "{s}/manifest.bin", .{dir}) catch return error.PathTooLong;
 }
 
-pub fn loadManifestSlot(dir: []const u8) StoreError!?struct { slot: fmt.ManifestSlot, active_idx: u1 } {
+pub const LoadedManifest = struct { slot: fmt.ManifestSlot, active_idx: u1 };
+
+pub fn loadManifestSlot(dir: []const u8) StoreError!?LoadedManifest {
+    return loadManifestSlotFs(fsmod.real, dir);
+}
+
+pub fn loadManifestSlotFs(fs: fsmod.Fs, dir: []const u8) StoreError!?LoadedManifest {
     var path_buf: [sys.max_path_bytes]u8 = undefined;
     const mpath = try formatManifestPath(&path_buf, dir);
-    const fd = sys.open(mpath, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch |e| switch (e) {
+    const fd = fs.open(mpath, .read) catch |e| switch (e) {
         error.FileNotFound => return null,
-        else => return error.OpenFailed,
+        else => return ioErr(e, error.OpenFailed),
     };
-    defer sys.close(fd);
+    defer fs.close(fd);
 
     var raw: [2 * fmt.PAGE_SIZE]u8 align(fmt.PAGE_SIZE) = undefined;
     var read_total: usize = 0;
     while (read_total < raw.len) {
-        const n = sys.pread(fd, raw[read_total..], read_total) catch return error.OpenFailed;
+        const n = fs.pread(fd, raw[read_total..], read_total) catch |e| return ioErr(e, error.OpenFailed);
         if (n == 0) break;
         read_total += n;
     }
@@ -153,15 +151,24 @@ pub const StoreWriter = struct {
     gpa: std.mem.Allocator,
     dir: []u8,
     cfg: StoreConfig,
-    manifest_fd: sys.fd_t,
+    fs: fsmod.Fs,
+    manifest_fd: fsmod.Handle,
     manifest: fmt.ManifestSlot,
     active_slot_idx: u1,
 
     // Currently mapped hot segment
-    hot_fd: sys.fd_t = -1,
+    hot_fd: fsmod.Handle = -1,
     hot_map: ?[]align(fmt.PAGE_SIZE) u8 = null,
     hot_hdr: ?*fmt.SegmentHeader = null,
     hot_created_ns: i64 = 0,
+    /// The last tx_ns the server clock handed out; the next is past it even
+    /// when the wall clock steps back.
+    last_tx_ns: i64 = 0,
+    /// persistManifest wrote a slot whose sync failed; ensureHot retries it.
+    manifest_sync_pending: bool = false,
+    /// The hot segment a seal superseded but could not unlink before its
+    /// manifest was durable.
+    superseded_hot: ?u64 = null,
 
     // In-memory attr lookup for the current hot segment: "ns\x00name" -> attr_id
     attr_map: std.StringHashMapUnmanaged(u32) = .{},
@@ -172,35 +179,45 @@ pub const StoreWriter = struct {
     recovered_dropped_batches: u64 = 0,
 
     pub fn open(gpa: std.mem.Allocator, dir: []const u8, cfg: StoreConfig) StoreError!StoreWriter {
-        ring.ensureDir0700(dir) catch return error.DirCreateFailed;
+        const fs = cfg.fs;
+        fs.mkdirp(dir) catch |e| return ioErr(e, error.DirCreateFailed);
         const dir_copy = gpa.dupe(u8, dir) catch return error.OutOfMemory;
         errdefer gpa.free(dir_copy);
 
         var mpath_buf: [sys.max_path_bytes]u8 = undefined;
         const mpath = try formatManifestPath(&mpath_buf, dir);
-        const mfd = sys.open(mpath, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, 0o600) catch return error.OpenFailed;
-        errdefer sys.close(mfd);
+        const mfd = fs.open(mpath, .create) catch |e| return ioErr(e, error.OpenFailed);
+        errdefer fs.close(mfd);
 
         var self = StoreWriter{
             .gpa = gpa,
             .dir = dir_copy,
             .cfg = cfg,
+            .fs = fs,
             .manifest_fd = mfd,
             .manifest = std.mem.zeroes(fmt.ManifestSlot),
             .active_slot_idx = 0,
         };
 
-        const loaded = loadManifestSlot(dir) catch |e| switch (e) {
-            error.CorruptManifest => return error.CorruptManifest,
-            else => return e,
-        };
+        const loaded = try loadManifestSlotFs(fs, dir);
 
         if (loaded) |l| {
             self.manifest = l.slot;
             self.active_slot_idx = l.active_idx;
+            errdefer {
+                self.unmapHot();
+                self.clearAttrMap();
+                self.attr_map.deinit(gpa);
+                self.attr_keys.deinit(gpa);
+            }
+            // The last process may have died between writing this slot and
+            // syncing it; orphans go and appends start only once it is durable.
+            if (cfg.fsync_enabled) try self.settleSlot(&l.slot);
             try self.openOrRecoverHotSegment(self.manifest.hot_seg_id);
+            try self.resumeServerClock();
+            try self.removeOrphans();
         } else {
-            sys.ftruncate(mfd, 2 * fmt.PAGE_SIZE) catch return error.TruncateFailed;
+            fs.truncate(mfd, 2 * fmt.PAGE_SIZE) catch |e| return ioErr(e, error.TruncateFailed);
             self.manifest.magic = fmt.MANIFEST_MAGIC;
             self.manifest.version = fmt.FORMAT_VERSION;
             self.manifest.gen = 1;
@@ -209,7 +226,9 @@ pub const StoreWriter = struct {
             self.manifest.hot_seg_id = 1;
             self.manifest.hot_min_tx_seq = 1;
             try self.createFreshHotSegment(1);
-            try self.persistManifest();
+            errdefer self.unmapHot();
+            const empty = std.mem.zeroes(fmt.ManifestSlot);
+            try self.persistManifest(&empty);
         }
 
         return self;
@@ -221,7 +240,7 @@ pub const StoreWriter = struct {
         self.attr_map.deinit(self.gpa);
         self.attr_keys.deinit(self.gpa);
         if (self.manifest_fd >= 0) {
-            sys.close(self.manifest_fd);
+            self.fs.close(self.manifest_fd);
             self.manifest_fd = -1;
         }
         self.gpa.free(self.dir);
@@ -235,12 +254,12 @@ pub const StoreWriter = struct {
 
     fn unmapHot(self: *StoreWriter) void {
         if (self.hot_map) |m| {
-            _ = linux.munmap(m.ptr, m.len);
+            self.fs.unmap(m);
             self.hot_map = null;
             self.hot_hdr = null;
         }
         if (self.hot_fd >= 0) {
-            sys.close(self.hot_fd);
+            self.fs.close(self.hot_fd);
             self.hot_fd = -1;
         }
     }
@@ -250,6 +269,7 @@ pub const StoreWriter = struct {
         arena_off: u64,
         dict_off: u64,
         checks_off: u64,
+        src_off: u64,
         total_len: usize,
     } {
         const tlog_off: usize = fmt.PAGE_SIZE;
@@ -260,12 +280,16 @@ pub const StoreWriter = struct {
         const dict_bytes = fmt.alignPage(@as(usize, cfg.hot_max_dict) * @sizeOf(fmt.DictSlot));
         const checks_off = dict_off + dict_bytes;
         const checks_bytes = fmt.alignPage(@as(usize, cfg.hot_max_batches) * @sizeOf(fmt.BatchCheck));
+        const src_off = checks_off + checks_bytes;
+        const src_bytes = fmt.alignPage(@as(usize, cfg.hot_max_datoms) * @sizeOf(i64)) +
+            fmt.alignPage(@as(usize, cfg.hot_max_batches) * @sizeOf(u32));
         return .{
             .tlog_off = tlog_off,
             .arena_off = arena_off,
             .dict_off = dict_off,
             .checks_off = checks_off,
-            .total_len = checks_off + checks_bytes,
+            .src_off = src_off,
+            .total_len = src_off + src_bytes,
         };
     }
 
@@ -275,16 +299,16 @@ pub const StoreWriter = struct {
 
         var pbuf: [sys.max_path_bytes]u8 = undefined;
         const path = try formatSegPath(&pbuf, self.dir, seg_id, "hot");
-        const fd = sys.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600) catch return error.OpenFailed;
-        errdefer sys.close(fd);
+        const fd = self.fs.open(path, .create_trunc) catch |e| return ioErr(e, error.OpenFailed);
+        errdefer self.fs.close(fd);
 
         const layout = hotTotalBytes(self.cfg);
-        sys.ftruncate(fd, layout.total_len) catch return error.TruncateFailed;
+        self.fs.truncate(fd, layout.total_len) catch |e| return ioErr(e, error.TruncateFailed);
 
-        const rc = linux.mmap(null, layout.total_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
-        if (isErr(rc)) return error.MmapFailed;
-        const base: [*]align(fmt.PAGE_SIZE) u8 = @ptrFromInt(rc);
-        _ = linux.madvise(base, layout.total_len, fmt.MADV_NOHUGEPAGE);
+        // fdatasync on the file keeps its bytes, not its name: without this a
+        // power cut could drop the new hot file and every batch synced into it.
+        if (self.cfg.fsync_enabled) self.fs.syncDir(self.dir) catch |e| return ioErr(e, error.SyncFailed);
+        const base = (self.fs.map(fd, layout.total_len, true) catch |e| return ioErr(e, error.MmapFailed)).ptr;
 
         const hdr: *fmt.SegmentHeader = @ptrCast(base);
         @memset(base[0..fmt.PAGE_SIZE], 0);
@@ -297,6 +321,8 @@ pub const StoreWriter = struct {
         hdr.arena_off = layout.arena_off;
         hdr.dict_off = layout.dict_off;
         hdr.eavt_off = layout.checks_off; // BatchCheck log while hot
+        hdr.src_off = layout.src_off;
+        hdr.flags = fmt.SEG_FLAG_PRODUCER_NS | (if (self.cfg.tx_clock == .server) fmt.SEG_FLAG_SERVER_TX_NS else 0);
         hdr.max_datoms = self.cfg.hot_max_datoms;
         hdr.max_arena = self.cfg.hot_max_arena;
         hdr.max_dict = self.cfg.hot_max_dict;
@@ -308,7 +334,112 @@ pub const StoreWriter = struct {
         self.hot_fd = fd;
         self.hot_map = base[0..layout.total_len];
         self.hot_hdr = hdr;
-        self.hot_created_ns = @intCast(sys.nanoTimestamp());
+        self.hot_created_ns = self.fs.nowNs();
+    }
+
+    /// Resumes the server clock only from sealed segments it stamped itself:
+    /// a producer-stamped segment's max_tx_ns can lie far in the future.
+    fn resumeServerClock(self: *StoreWriter) StoreError!void {
+        for (self.manifest.segments[0..self.manifest.seg_count]) |entry| {
+            if (entry.max_tx_ns <= self.last_tx_ns) continue;
+            var pbuf: [sys.max_path_bytes]u8 = undefined;
+            const path = try formatSegPath(&pbuf, self.dir, entry.seg_id, "sealed");
+            const m = try self.mapSealed(path);
+            defer self.fs.unmap(m);
+            const shdr: *const fmt.SegmentHeader = @ptrCast(m.ptr);
+            if (m.len >= fmt.PAGE_SIZE and shdr.flags & fmt.SEG_FLAG_SERVER_TX_NS != 0) self.last_tx_ns = entry.max_tx_ns;
+        }
+    }
+
+    /// Maps a sealed segment read-only. The mapping outlives the handle.
+    fn mapSealed(self: *StoreWriter, path: []const u8) StoreError![]align(fmt.PAGE_SIZE) u8 {
+        const fd = self.fs.open(path, .read) catch |e| return ioErr(e, error.OpenFailed);
+        defer self.fs.close(fd);
+        const size = self.fs.size(fd) catch |e| return ioErr(e, error.OpenFailed);
+        if (size < fmt.PAGE_SIZE) return error.CorruptSegment;
+        return self.fs.map(fd, @intCast(size), false) catch |e| ioErr(e, error.MmapFailed);
+    }
+
+    /// Deletes segment files the manifest does not name: a sealed.tmp a
+    /// crash cut short, a sealed file or next hot file a crash wrote before
+    /// the manifest slot that would name it landed, and files a merge,
+    /// prune or forget replaced before a crash stopped it unlinking them.
+    fn removeOrphans(self: *StoreWriter) StoreError!void {
+        const Collect = struct {
+            gpa: std.mem.Allocator,
+            names: std.ArrayListUnmanaged([]u8) = .empty,
+            oom: bool = false,
+            fn add(ctx: *anyopaque, name: []const u8) void {
+                const c: *@This() = @ptrCast(@alignCast(ctx));
+                if (!std.mem.startsWith(u8, name, "seg-")) return;
+                const copy = c.gpa.dupe(u8, name) catch {
+                    c.oom = true;
+                    return;
+                };
+                c.names.append(c.gpa, copy) catch {
+                    c.gpa.free(copy);
+                    c.oom = true;
+                };
+            }
+        };
+        var c: Collect = .{ .gpa = self.gpa };
+        defer {
+            for (c.names.items) |n| self.gpa.free(n);
+            c.names.deinit(self.gpa);
+        }
+        self.fs.list(self.dir, &c, Collect.add) catch |e| return ioErr(e, error.OpenFailed);
+        if (c.oom) return error.OutOfMemory;
+        for (c.names.items) |name| {
+            const dot = std.mem.indexOfScalar(u8, name, '.') orelse continue;
+            const id = std.fmt.parseInt(u64, name["seg-".len..dot], 10) catch continue;
+            const ext = name[dot + 1 ..];
+            const keep = if (std.mem.eql(u8, ext, "hot"))
+                id == self.manifest.hot_seg_id
+            else if (std.mem.eql(u8, ext, "sealed")) blk: {
+                for (self.manifest.segments[0..self.manifest.seg_count]) |s| {
+                    if (s.seg_id == id) break :blk true;
+                }
+                break :blk false;
+            } else !std.mem.eql(u8, ext, "sealed.tmp");
+            if (keep) continue;
+            var pbuf: [sys.max_path_bytes]u8 = undefined;
+            const path = std.fmt.bufPrint(&pbuf, "{s}/{s}", .{ self.dir, name }) catch continue;
+            self.fs.unlink(path) catch |e| if (e == error.Crashed) return error.Crashed;
+        }
+    }
+
+    /// Maps the hot segment the manifest names when an earlier failure left
+    /// none mapped.
+    fn ensureHot(self: *StoreWriter) StoreError!void {
+        // A slot written but not synced may name a hot segment that recovery
+        // would not open; nothing is written there until the slot is durable.
+        if (self.manifest_sync_pending) {
+            try self.settleSlot(&self.manifest);
+            try self.dropSupersededHot();
+        }
+        if (self.hot_hdr == null) try self.createFreshHotSegment(self.manifest.hot_seg_id);
+    }
+
+    /// Makes the active slot durable. After a failed fsync the kernel may
+    /// have dropped the dirty page, so the slot is written again rather than
+    /// only synced again. The CRC is taken anew: counters move in memory
+    /// (a merge takes a segment id) after the slot was last written.
+    fn settleSlot(self: *StoreWriter, slot: *const fmt.ManifestSlot) StoreError!void {
+        var out = slot.*;
+        out.crc32 = fmt.manifestSlotCrc(&out);
+        const off: u64 = @as(u64, self.active_slot_idx) * fmt.PAGE_SIZE;
+        self.fs.pwrite(self.manifest_fd, std.mem.asBytes(&out), off) catch |e| return ioErr(e, error.WriteFailed);
+        self.fs.sync(self.manifest_fd) catch |e| return ioErr(e, error.SyncFailed);
+        self.manifest_sync_pending = false;
+    }
+
+    /// Once a durable manifest no longer names it, the hot segment a seal
+    /// left behind goes.
+    fn dropSupersededHot(self: *StoreWriter) StoreError!void {
+        const id = self.superseded_hot orelse return;
+        var buf: [sys.max_path_bytes]u8 = undefined;
+        self.fs.unlink(try formatSegPath(&buf, self.dir, id, "hot")) catch |e| if (e == error.Crashed) return error.Crashed;
+        self.superseded_hot = null;
     }
 
     /// Re-opens an existing hot segment after restart or crash, verifying the
@@ -316,35 +447,38 @@ pub const StoreWriter = struct {
     fn openOrRecoverHotSegment(self: *StoreWriter, seg_id: u64) StoreError!void {
         var pbuf: [sys.max_path_bytes]u8 = undefined;
         const path = try formatSegPath(&pbuf, self.dir, seg_id, "hot");
-        const fd = sys.open(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0) catch |e| switch (e) {
+        const fd = self.fs.open(path, .read_write) catch |e| switch (e) {
             error.FileNotFound => return self.createFreshHotSegment(seg_id),
-            else => return error.OpenFailed,
+            else => return ioErr(e, error.OpenFailed),
         };
-        errdefer sys.close(fd);
+        errdefer self.fs.close(fd);
 
-        const st = sys.fstat(fd) catch return error.OpenFailed;
-        if (st.size < @as(i64, @intCast(fmt.PAGE_SIZE))) {
-            sys.close(fd);
+        const size = self.fs.size(fd) catch |e| return ioErr(e, error.OpenFailed);
+        if (size < fmt.PAGE_SIZE) {
+            self.fs.close(fd);
             return self.createFreshHotSegment(seg_id);
         }
-        const total_len: usize = @intCast(st.size);
-        const rc = linux.mmap(null, total_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
-        if (isErr(rc)) return error.MmapFailed;
-        const base: [*]align(fmt.PAGE_SIZE) u8 = @ptrFromInt(rc);
-        _ = linux.madvise(base, total_len, fmt.MADV_NOHUGEPAGE);
+        const total_len: usize = @intCast(size);
+        const mapped = self.fs.map(fd, total_len, true) catch |e| return ioErr(e, error.MmapFailed);
+        const base = mapped.ptr;
 
         const hdr: *fmt.SegmentHeader = @ptrCast(base);
         if (!std.mem.eql(u8, &hdr.magic, &fmt.SEG_MAGIC) or hdr.version != fmt.FORMAT_VERSION or hdr.state != fmt.SEG_STATE_HOT) {
-            _ = linux.munmap(base, total_len);
-            sys.close(fd);
+            self.fs.unmap(mapped);
+            self.fs.close(fd);
             return self.createFreshHotSegment(seg_id);
         }
+        const src = hotSrcColumn(hdr, base, total_len);
+        const dict_log = if (src != null) hotDictLog(hdr, base, total_len) else null;
+        const dict_base: [*]const fmt.DictSlot = @ptrCast(@alignCast(base + @as(usize, @intCast(hdr.dict_off))));
+        var logged_dict: u32 = 0;
 
         // Walk BatchCheck chain from batch 0 to recover exact last valid batch boundary.
         const tlog_base: [*]const fmt.Datom = @ptrCast(@alignCast(base + @as(usize, @intCast(hdr.tlog_off))));
         const arena_base: [*]const u8 = base + @as(usize, @intCast(hdr.arena_off));
         const checks_off: usize = @intCast(hdr.eavt_off);
-        const max_checks = if (checks_off < total_len) (total_len - checks_off) / @sizeOf(fmt.BatchCheck) else 0;
+        // The bound appends use, so slots past the BatchCheck array are never read as checks.
+        const max_checks = hotBatchCap(hdr, base, total_len);
         const checks: [*]const fmt.BatchCheck = @ptrCast(@alignCast(base + checks_off));
 
         var valid_datoms: u64 = 0;
@@ -368,6 +502,15 @@ pub const StoreWriter = struct {
             const d_slice = tlog_base[@intCast(valid_datoms)..@intCast(valid_datoms + bc.datom_count)];
             crc_state.update(std.mem.sliceAsBytes(d_slice));
             crc_state.update(arena_base[@intCast(valid_arena)..@intCast(valid_arena + bc.arena_bytes)]);
+            if (src) |s| crc_state.update(std.mem.sliceAsBytes(s[@intCast(valid_datoms)..@intCast(valid_datoms + bc.datom_count)]));
+            var dict_after = logged_dict;
+            if (dict_log) |dl| {
+                if (bi >= dl.len) break;
+                dict_after = dl[bi];
+                if (dict_after < logged_dict or dict_after > hdr.max_dict) break;
+                crc_state.update(std.mem.sliceAsBytes(dict_base[logged_dict..dict_after]));
+                crc_state.update(std.mem.asBytes(&dl[bi]));
+            }
             if (crc_state.final() != bc.crc32) {
                 self.recovered_dropped_batches += 1;
                 break;
@@ -383,6 +526,7 @@ pub const StoreWriter = struct {
             valid_datoms += bc.datom_count;
             valid_arena += bc.arena_bytes;
             valid_batches += 1;
+            logged_dict = dict_after;
         }
 
         // Zero any trailing invalid batch slot so future recovery stops cleanly.
@@ -398,7 +542,7 @@ pub const StoreWriter = struct {
         hdr.datom_count = valid_datoms;
         hdr.arena_used = valid_arena;
         hdr.batch_count = valid_batches;
-        if (hdr.dict_count > hdr.max_dict) hdr.dict_count = max_attr_plus_1;
+        if (dict_log != null) hdr.dict_count = logged_dict else if (hdr.dict_count > hdr.max_dict) hdr.dict_count = max_attr_plus_1;
         // Validate dict_count bounds against valid_arena.
         const dict_slots: [*]const fmt.DictSlot = @ptrCast(@alignCast(base + @as(usize, @intCast(hdr.dict_off))));
         var valid_dict: u32 = 0;
@@ -420,7 +564,10 @@ pub const StoreWriter = struct {
         self.hot_fd = fd;
         self.hot_map = base[0..total_len];
         self.hot_hdr = hdr;
-        self.hot_created_ns = if (valid_datoms > 0) min_ns else @intCast(sys.nanoTimestamp());
+        self.hot_created_ns = if (valid_datoms > 0) min_ns else self.fs.nowNs();
+        // A producer-stamped tx_ns can lie far in the future; resuming from it
+        // would push every later server stamp past it.
+        if (valid_datoms > 0 and hdr.flags & fmt.SEG_FLAG_SERVER_TX_NS != 0) self.last_tx_ns = @max(self.last_tx_ns, max_ns);
 
         // Rebuild in-memory attr_map from recovered dict slots.
         self.clearAttrMap();
@@ -431,6 +578,39 @@ pub const StoreWriter = struct {
             const name = arena_base[ds.str_off + ds.ns_len .. ds.str_off + ds.ns_len + ds.name_len];
             try self.rememberAttrKey(ns, name, ai);
         }
+    }
+
+    /// The producer-time column of a hot segment that has one: an i64 per
+    /// datom slot, written with the datom and covered by its batch CRC.
+    fn hotSrcColumn(hdr: *const fmt.SegmentHeader, base: [*]align(fmt.PAGE_SIZE) u8, len: usize) ?[]i64 {
+        if (hdr.flags & fmt.SEG_FLAG_PRODUCER_NS == 0) return null;
+        const off: usize = @intCast(hdr.src_off);
+        const n: usize = @intCast(hdr.max_datoms);
+        if (off % 8 != 0 or off + n * @sizeOf(i64) > len) return null;
+        return @as([*]i64, @ptrCast(@alignCast(base + off)))[0..n];
+    }
+
+    /// Dict slots are not in the arena the batch CRC covers, so a torn dict
+    /// page would pass recovery and orphan attr ids. Segments with the
+    /// producer column also log each batch's dict_count after it, one u32
+    /// per batch slot just past the column, and hash the slots it added.
+    /// Sized from the file, not the config: a restart with another
+    /// hot_max_batches must hash the same slots recovery does.
+    fn hotDictLog(hdr: *const fmt.SegmentHeader, base: [*]align(fmt.PAGE_SIZE) u8, len: usize) ?[]u32 {
+        if (hdr.flags & fmt.SEG_FLAG_PRODUCER_NS == 0) return null;
+        const off: usize = @as(usize, @intCast(hdr.src_off)) + fmt.alignPage(@as(usize, @intCast(hdr.max_datoms)) * @sizeOf(i64));
+        if (off > len) return null;
+        return @as([*]u32, @ptrCast(@alignCast(base + off)))[0 .. (len - off) / @sizeOf(u32)];
+    }
+
+    /// How many batches this hot file has room for, whatever the config now
+    /// says: its BatchCheck array (and dict log) were sized when it was made.
+    fn hotBatchCap(hdr: *const fmt.SegmentHeader, base: [*]align(fmt.PAGE_SIZE) u8, len: usize) usize {
+        const checks: usize = @intCast(hdr.eavt_off);
+        const end: usize = if (hdr.flags & fmt.SEG_FLAG_PRODUCER_NS != 0) @intCast(hdr.src_off) else len;
+        if (end < checks) return 0;
+        const cap = (end - checks) / @sizeOf(fmt.BatchCheck);
+        return if (hotDictLog(hdr, base, len)) |dl| @min(cap, dl.len) else cap;
     }
 
     fn rememberAttrKey(self: *StoreWriter, ns: []const u8, name: []const u8, id: u32) StoreError!void {
@@ -580,6 +760,7 @@ pub const StoreWriter = struct {
     /// Returns the highest assigned `tx_seq` (or 0 if all items were privacy-filtered).
     pub fn appendBatch(self: *StoreWriter, items: []const InputDatom, durable_sync: bool) StoreError!u64 {
         if (items.len == 0) return 0;
+        try self.ensureHot();
 
         // Estimate needed space; seal current hot segment if it wouldn't fit or aged out.
         const hdr_check = self.hot_hdr.?;
@@ -587,12 +768,12 @@ pub const StoreWriter = struct {
         for (items) |it| {
             est_arena += fmt.align8(it.attr_ns.len + it.attr_name.len) + fmt.align8(it.payload.len + 32);
         }
-        const now_ns: i64 = @intCast(sys.nanoTimestamp());
+        const now_ns: i64 = self.fs.nowNs();
         const age_exceeded = hdr_check.datom_count > 0 and (now_ns - self.hot_created_ns >= self.cfg.hot_max_age_ns);
         const space_exceeded =
             hdr_check.datom_count + items.len > hdr_check.max_datoms or
             hdr_check.arena_used + est_arena > hdr_check.max_arena or
-            hdr_check.batch_count + 1 >= self.cfg.hot_max_batches;
+            hdr_check.batch_count + 1 >= @min(self.cfg.hot_max_batches, hotBatchCap(hdr_check, self.hot_map.?.ptr, self.hot_map.?.len));
 
         if (age_exceeded or space_exceeded) {
             if (hdr_check.datom_count > 0) {
@@ -604,10 +785,13 @@ pub const StoreWriter = struct {
         const map = self.hot_map.?;
         const committed_dict = hdr.dict_count;
         const committed_next_tx_seq = self.manifest.next_tx_seq;
+        const committed_last_tx_ns = self.last_tx_ns;
         errdefer {
             self.forgetAttrsFrom(committed_dict);
             self.manifest.next_tx_seq = committed_next_tx_seq;
+            self.last_tx_ns = committed_last_tx_ns;
         }
+        const src_col = hotSrcColumn(hdr, map.ptr, map.len);
         const tlog_base: [*]fmt.Datom = @ptrCast(@alignCast(map.ptr + @as(usize, @intCast(hdr.tlog_off))));
         const arena_base: [*]u8 = map.ptr + @as(usize, @intCast(hdr.arena_off));
         const dict_slots: [*]fmt.DictSlot = @ptrCast(@alignCast(map.ptr + @as(usize, @intCast(hdr.dict_off))));
@@ -701,7 +885,16 @@ pub const StoreWriter = struct {
             self.manifest.next_tx_seq += 1;
             last_tx_seq = tx_seq;
 
-            const tx_ns = if (it.tx_ns != 0) it.tx_ns else now_ns;
+            const tx_ns = switch (self.cfg.tx_clock) {
+                // Strictly increasing, so (tx_ns, tx_seq) order is arrival order
+                // and a range scan over sealed T-logs is one binary search.
+                .server => blk: {
+                    self.last_tx_ns = @max(now_ns, self.last_tx_ns + 1);
+                    break :blk self.last_tx_ns;
+                },
+                .producer => if (it.tx_ns != 0) it.tx_ns else now_ns,
+            };
+            if (src_col) |s| s[datom_cursor] = it.tx_ns;
             if (tx_ns < min_ns) min_ns = tx_ns;
             if (tx_ns > max_ns) max_ns = tx_ns;
             if (tx_seq < min_seq) min_seq = tx_seq;
@@ -731,7 +924,13 @@ pub const StoreWriter = struct {
         var crc_state = fmt.Crc32c.init();
         crc_state.update(std.mem.sliceAsBytes(tlog_base[start_datom..datom_cursor]));
         crc_state.update(arena_base[@intCast(start_arena)..@intCast(arena_cursor)]);
+        if (src_col) |s| crc_state.update(std.mem.sliceAsBytes(s[start_datom..datom_cursor]));
         const batch_idx = hdr.batch_count;
+        if (hotDictLog(hdr, map.ptr, map.len)) |dl| {
+            dl[batch_idx] = dict_cursor;
+            crc_state.update(std.mem.sliceAsBytes(dict_slots[committed_dict..dict_cursor]));
+            crc_state.update(std.mem.asBytes(&dl[batch_idx]));
+        }
         checks[batch_idx] = .{
             .magic = fmt.BATCH_MAGIC,
             .datom_count = @intCast(written),
@@ -740,7 +939,7 @@ pub const StoreWriter = struct {
         };
 
         if (durable_sync and self.cfg.fsync_enabled) {
-            try fdatasyncFd(self.hot_fd);
+            self.fs.sync(self.hot_fd) catch |e| return ioErr(e, error.SyncFailed);
         }
 
         // Release fence + seqlock bump on SegmentHeader.
@@ -780,6 +979,7 @@ pub const StoreWriter = struct {
     /// with sorted EAVT, AVET, 16 KB fence pointers, zone maps, Bloom filter, and CRC32C,
     /// then swaps the A/B manifest slot atomically and opens a fresh hot segment.
     pub fn sealCurrentHot(self: *StoreWriter) StoreError!void {
+        try self.ensureHot();
         const hdr = self.hot_hdr.?;
         if (hdr.datom_count == 0) return;
         if (self.manifest.seg_count >= fmt.MAX_MANIFEST_SEGS) try self.makeRoomInManifest();
@@ -791,9 +991,13 @@ pub const StoreWriter = struct {
         const dict: []const fmt.DictSlot = @as([*]const fmt.DictSlot, @ptrCast(@alignCast(map.ptr + @as(usize, @intCast(hdr.dict_off)))))[0..hdr.dict_count];
 
         const sealed_id = hdr.seg_id;
-        try self.writeSealedFile(sealed_id, tlog, arena, dict, hdr.min_tx_ns, hdr.max_tx_ns, hdr.min_tx_seq, hdr.max_tx_seq);
+        const src: ?[]const i64 = if (hotSrcColumn(hdr, map.ptr, map.len)) |s| s[0..n] else null;
+        try self.writeSealedFile(sealed_id, tlog, src, hdr.flags & fmt.SEG_FLAG_SERVER_TX_NS, arena, dict, hdr.min_tx_ns, hdr.max_tx_ns, hdr.min_tx_seq, hdr.max_tx_seq);
 
-        // Update manifest with sealed segment and allocate next hot segment.
+        // The manifest names the sealed segment and the next hot one before
+        // that file exists (open creates a missing hot segment), so until the
+        // slot lands the current hot segment is still the one recovery reads.
+        const before = self.manifest;
         const new_hot_id = self.manifest.next_seg_id;
         self.manifest.next_seg_id += 1;
         const idx = self.manifest.seg_count;
@@ -808,19 +1012,33 @@ pub const StoreWriter = struct {
         self.manifest.hot_seg_id = new_hot_id;
         self.manifest.hot_min_tx_seq = self.manifest.next_tx_seq;
 
+        self.persistManifest(&before) catch |e| {
+            // The slot is written (only its sync failed), so the old hot
+            // segment is sealed: appends must go to the new one, never here.
+            if (self.manifest.hot_seg_id == new_hot_id) {
+                self.unmapHot();
+                self.superseded_hot = sealed_id;
+            }
+            return e;
+        };
+        // A failure here leaves no hot segment; the next append makes it.
         try self.createFreshHotSegment(new_hot_id);
-        try self.persistManifest();
 
         // Remove superseded .hot file now that manifest points to .sealed + new .hot.
         var old_hot_buf: [sys.max_path_bytes]u8 = undefined;
         const old_hot = try formatSegPath(&old_hot_buf, self.dir, sealed_id, "hot");
-        sys.unlink(old_hot) catch {};
+        self.fs.unlink(old_hot) catch |e| if (e == error.Crashed) return error.Crashed;
     }
 
     fn writeSealedFile(
         self: *StoreWriter,
         seg_id: u64,
         tlog_in: []const fmt.Datom,
+        /// What each producer stamped, beside tlog_in; null when the
+        /// segments it came from predate the column (read back as 0).
+        src_in: ?[]const i64,
+        /// SEG_FLAG_SERVER_TX_NS when every tx_ns came from the server clock.
+        clock_flag: u32,
         arena: []const u8,
         dict: []const fmt.DictSlot,
         min_tx_ns: i64,
@@ -831,7 +1049,20 @@ pub const StoreWriter = struct {
         const n = tlog_in.len;
         const tlog = self.gpa.dupe(fmt.Datom, tlog_in) catch return error.OutOfMemory;
         defer self.gpa.free(tlog);
-        if (self.cfg.sort_tlog_at_seal) std.mem.sort(fmt.Datom, tlog, {}, tlogLess);
+        const src = self.gpa.alloc(i64, n) catch return error.OutOfMemory;
+        defer self.gpa.free(src);
+        if (src_in) |s| @memcpy(src, s) else @memset(src, 0);
+        if (self.cfg.sort_tlog_at_seal) {
+            // Sort datom and producer time together; they are parallel columns.
+            const pairs = self.gpa.alloc(TimedDatom, n) catch return error.OutOfMemory;
+            defer self.gpa.free(pairs);
+            for (pairs, tlog, src) |*p, d, s| p.* = .{ .d = d, .src = s };
+            std.mem.sort(TimedDatom, pairs, {}, TimedDatom.less);
+            for (pairs, tlog, src) |p, *d, *s| {
+                d.* = p.d;
+                s.* = p.src;
+            }
+        }
         // Build sorted EAVT and AVET index arrays.
         const eavt = self.gpa.alloc(fmt.EavtEntry, n) catch return error.OutOfMemory;
         defer self.gpa.free(eavt);
@@ -908,12 +1139,14 @@ pub const StoreWriter = struct {
         const avet_raw = std.mem.sliceAsBytes(avet);
         const fence_off = avet_off + fmt.alignPage(avet_raw.len);
         const fence_raw = std.mem.sliceAsBytes(fences);
-        const total_len = fence_off + fmt.alignPage(fence_raw.len);
+        const src_off = fence_off + fmt.alignPage(fence_raw.len);
+        const src_raw = std.mem.sliceAsBytes(src);
+        const total_len = src_off + fmt.alignPage(src_raw.len);
 
         // Compute whole-file payload CRC32C over sections (zero-padded to page boundaries).
         var file_crc = fmt.Crc32c.init();
         var zero_page: [fmt.PAGE_SIZE]u8 = @splat(0);
-        const sections = [_][]const u8{ tlog_raw, arena, dict_raw, eavt_raw, avet_raw, fence_raw };
+        const sections = [_][]const u8{ tlog_raw, arena, dict_raw, eavt_raw, avet_raw, fence_raw, src_raw };
         for (sections) |sec| {
             file_crc.update(sec);
             const pad = fmt.alignPage(sec.len) - sec.len;
@@ -944,7 +1177,8 @@ pub const StoreWriter = struct {
         hdr.eavt_fence_count = @intCast(eavt_fence_count);
         hdr.avet_fence_count = @intCast(avet_fence_count);
         hdr.zone_count = zone_count;
-        hdr.flags = if (self.cfg.sort_tlog_at_seal) fmt.SEG_FLAG_TLOG_TIME_SORTED else 0;
+        hdr.src_off = src_off;
+        hdr.flags = fmt.SEG_FLAG_PRODUCER_NS | clock_flag | (if (self.cfg.sort_tlog_at_seal) fmt.SEG_FLAG_TLOG_TIME_SORTED else 0);
         hdr.file_crc32 = file_crc.final();
         hdr.bloom = bloom;
         hdr.zones = zones;
@@ -957,45 +1191,62 @@ pub const StoreWriter = struct {
         const tmp_path = try formatSegPath(&tmp_buf, self.dir, seg_id, "sealed.tmp");
         const final_path = try formatSegPath(&final_buf, self.dir, seg_id, "sealed");
 
-        const fd = sys.open(tmp_path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600) catch return error.OpenFailed;
+        const fs = self.fs;
+        const fd = fs.open(tmp_path, .create_trunc) catch |e| return ioErr(e, error.OpenFailed);
+        var fd_open = true;
         errdefer {
-            sys.close(fd);
-            sys.unlink(tmp_path) catch {};
+            if (fd_open) fs.close(fd);
+            fs.unlink(tmp_path) catch {};
         }
 
-        try writeAllFd(fd, std.mem.asBytes(&hdr));
+        var off: u64 = 0;
+        fs.pwrite(fd, std.mem.asBytes(&hdr), off) catch |e| return ioErr(e, error.WriteFailed);
+        off += fmt.PAGE_SIZE;
         for (sections) |sec| {
-            try writeAllFd(fd, sec);
+            fs.pwrite(fd, sec, off) catch |e| return ioErr(e, error.WriteFailed);
             const pad = fmt.alignPage(sec.len) - sec.len;
-            if (pad > 0) try writeAllFd(fd, zero_page[0..pad]);
+            if (pad > 0) fs.pwrite(fd, zero_page[0..pad], off + sec.len) catch |e| return ioErr(e, error.WriteFailed);
+            off += fmt.alignPage(sec.len);
         }
-        const st = sys.fstat(fd) catch return error.WriteFailed;
-        std.debug.assert(@as(usize, @intCast(st.size)) == total_len);
+        std.debug.assert(off == total_len);
 
-        if (self.cfg.fsync_enabled) {
-            try fdatasyncFd(fd);
-        }
-        sys.close(fd);
+        if (self.cfg.fsync_enabled) fs.sync(fd) catch |e| return ioErr(e, error.SyncFailed);
+        fs.close(fd);
+        fd_open = false;
 
-        var tmp_z: [sys.max_path_bytes]u8 = undefined;
-        var final_z: [sys.max_path_bytes]u8 = undefined;
-        @memcpy(tmp_z[0..tmp_path.len], tmp_path);
-        tmp_z[tmp_path.len] = 0;
-        @memcpy(final_z[0..final_path.len], final_path);
-        final_z[final_path.len] = 0;
-        sys.renameZ(@ptrCast(&tmp_z), @ptrCast(&final_z)) catch return error.RenameFailed;
+        fs.rename(tmp_path, final_path) catch |e| return ioErr(e, error.RenameFailed);
+        // The manifest about to name this file must not outlive its name.
+        if (self.cfg.fsync_enabled) fs.syncDir(self.dir) catch |e| return ioErr(e, error.SyncFailed);
     }
 
-    fn persistManifest(self: *StoreWriter) StoreError!void {
+    /// Writes self.manifest to the inactive slot. Once the write lands it is
+    /// the store's state (a killed process leaves it in the page cache), so
+    /// only a failed write puts `before`, the state the disk still holds,
+    /// back in memory; a failed sync after it does not.
+    fn persistManifest(self: *StoreWriter, before: *const fmt.ManifestSlot) StoreError!void {
+        // The other slot is the only durable one while this one's sync is
+        // pending; make this one durable before writing over that.
+        if (self.manifest_sync_pending) {
+            self.settleSlot(before) catch |e| {
+                self.manifest = before.*;
+                return e;
+            };
+        }
         const next_idx: u1 = 1 - self.active_slot_idx;
-        self.manifest.gen += 1;
+        self.manifest.gen = before.gen + 1;
         self.manifest.crc32 = fmt.manifestSlotCrc(&self.manifest);
         const off: u64 = @as(u64, next_idx) * fmt.PAGE_SIZE;
-        try pwriteAll(self.manifest_fd, std.mem.asBytes(&self.manifest), off);
-        if (self.cfg.fsync_enabled) {
-            try fdatasyncFd(self.manifest_fd);
-        }
+        self.fs.pwrite(self.manifest_fd, std.mem.asBytes(&self.manifest), off) catch |e| {
+            self.manifest = before.*;
+            return ioErr(e, error.WriteFailed);
+        };
         self.active_slot_idx = next_idx;
+        if (self.cfg.fsync_enabled) {
+            self.manifest_sync_pending = true;
+            self.fs.sync(self.manifest_fd) catch |e| return ioErr(e, error.SyncFailed);
+            self.manifest_sync_pending = false;
+        }
+        if (self.manifest.hot_seg_id != self.superseded_hot) try self.dropSupersededHot();
     }
 
     /// Physical privacy redaction (`facts forget --entity E`):
@@ -1006,7 +1257,7 @@ pub const StoreWriter = struct {
     pub fn forgetEntity(self: *StoreWriter, entity: u64) StoreError!usize {
         // 1. Emit immediate tombstone for live readers.
         _ = try self.appendBatch(&.{.{
-            .tx_ns = @intCast(sys.nanoTimestamp()),
+            .tx_ns = self.fs.nowNs(),
             .entity = entity,
             .attr_ns = "facts",
             .attr_name = "tombstone",
@@ -1031,17 +1282,13 @@ pub const StoreWriter = struct {
         for (self.manifest.segments[0..self.manifest.seg_count]) |seg_entry| {
             var pbuf: [sys.max_path_bytes]u8 = undefined;
             const path = try formatSegPath(&pbuf, self.dir, seg_entry.seg_id, "sealed");
-            const fd = sys.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch continue;
-            const st = sys.fstat(fd) catch {
-                sys.close(fd);
-                continue;
+            const m = self.mapSealed(path) catch |e| switch (e) {
+                error.Crashed => return e,
+                else => continue,
             };
-            const len: usize = @intCast(st.size);
-            const rc = linux.mmap(null, len, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0);
-            sys.close(fd);
-            if (isErr(rc)) continue;
-            const base: [*]align(fmt.PAGE_SIZE) u8 = @ptrFromInt(rc);
-            defer _ = linux.munmap(base, len);
+            defer self.fs.unmap(m);
+            const base = m.ptr;
+            const s_src = sealedSrc(@ptrCast(base), base, m.len);
 
             const shdr: *const fmt.SegmentHeader = @ptrCast(base);
             if (!fmt.bloomMayContain(&shdr.bloom, entity)) {
@@ -1056,12 +1303,15 @@ pub const StoreWriter = struct {
 
             var kept: std.ArrayListUnmanaged(fmt.Datom) = .empty;
             defer kept.deinit(self.gpa);
+            var kept_src: std.ArrayListUnmanaged(i64) = .empty;
+            defer kept_src.deinit(self.gpa);
             var seg_removed: usize = 0;
-            for (tlog) |d| {
+            for (tlog, 0..) |d, i| {
                 if (d.entity == entity) {
                     seg_removed += 1;
                 } else {
                     kept.append(self.gpa, d) catch return error.OutOfMemory;
+                    kept_src.append(self.gpa, if (s_src) |s| s[i] else 0) catch return error.OutOfMemory;
                 }
             }
 
@@ -1112,7 +1362,8 @@ pub const StoreWriter = struct {
 
                 const new_id = self.manifest.next_seg_id;
                 self.manifest.next_seg_id += 1;
-                try self.writeSealedFile(new_id, kept.items, new_arena.items, new_dict, min_ns, max_ns, min_seq, max_seq);
+                const shdr0: *const fmt.SegmentHeader = @ptrCast(base);
+                try self.writeSealedFile(new_id, kept.items, kept_src.items, shdr0.flags & fmt.SEG_FLAG_SERVER_TX_NS, new_arena.items, new_dict, min_ns, max_ns, min_seq, max_seq);
                 new_segs[new_seg_count] = .{
                     .seg_id = new_id,
                     .min_tx_ns = min_ns,
@@ -1125,14 +1376,15 @@ pub const StoreWriter = struct {
         }
 
         if (old_to_unlink.items.len > 0) {
+            const before = self.manifest;
             self.manifest.segments = new_segs;
             self.manifest.seg_count = new_seg_count;
-            try self.persistManifest();
+            try self.persistManifest(&before);
 
             for (old_to_unlink.items) |old_id| {
                 var ubuf: [sys.max_path_bytes]u8 = undefined;
                 const upath = formatSegPath(&ubuf, self.dir, old_id, "sealed") catch continue;
-                sys.unlink(upath) catch {};
+                self.fs.unlink(upath) catch {};
             }
         }
         return removed_total;
@@ -1156,34 +1408,57 @@ pub const StoreWriter = struct {
             }
         }
         if (pruned > 0) {
+            const before = self.manifest;
             self.manifest.segments = new_segs;
             self.manifest.seg_count = new_count;
-            try self.persistManifest();
+            try self.persistManifest(&before);
             for (to_unlink.items) |sid| {
                 var ubuf: [sys.max_path_bytes]u8 = undefined;
                 const upath = formatSegPath(&ubuf, self.dir, sid, "sealed") catch continue;
-                sys.unlink(upath) catch {};
+                self.fs.unlink(upath) catch {};
             }
         }
         return pruned;
     }
 
-    /// Rolls the sealed segments of each finished UTC day (by `max_tx_ns`) up
-    /// into one segment. The writer seals hourly and keeps 90 days, about 2160
-    /// segments, while a manifest slot is one page that holds MAX_MANIFEST_SEGS;
-    /// a day per segment keeps that near 90 plus today's. Returns how many
-    /// manifest entries it freed.
+    /// Rolls sealed segments up by age: hourly seals of each finished UTC
+    /// day into one segment, then the days of each finished UTC month into
+    /// one (by `max_tx_ns`). A manifest slot is one page that holds
+    /// MAX_MANIFEST_SEGS; with both tiers a store keeps at most 24 + 31
+    /// entries for this month plus one per month before it, so 384 entries
+    /// hold 27 years before makeRoomInManifest has to merge further.
+    /// Returns how many manifest entries it freed.
     pub fn compactFinishedDays(self: *StoreWriter, now_ns: i64) StoreError!usize {
-        const today = @divFloor(now_ns, ns_per_day);
+        return try self.rollUp(.day, now_ns) + try self.rollUp(.month, now_ns);
+    }
+
+    pub const Tier = enum { day, month };
+
+    /// The UTC day, or the UTC month counted from 1970-01, holding `ns`.
+    pub fn tierKey(tier: Tier, ns: i64) i64 {
+        const day = @divFloor(ns, ns_per_day);
+        return switch (tier) {
+            .day => day,
+            .month => blk: {
+                const ed: std.time.epoch.EpochDay = .{ .day = @intCast(@max(day, 0)) };
+                const yd = ed.calculateYearDay();
+                const md = yd.calculateMonthDay();
+                break :blk (@as(i64, yd.year) - 1970) * 12 + @backingInt(md.month) - 1;
+            },
+        };
+    }
+
+    fn rollUp(self: *StoreWriter, tier: Tier, now_ns: i64) StoreError!usize {
+        const current = tierKey(tier, now_ns);
         var freed: usize = 0;
         var start: usize = 0;
         while (start < self.manifest.seg_count) {
-            const day = @divFloor(self.manifest.segments[start].max_tx_ns, ns_per_day);
+            const day = tierKey(tier, self.manifest.segments[start].max_tx_ns);
             var end = start + 1;
             while (end < self.manifest.seg_count and
-                @divFloor(self.manifest.segments[end].max_tx_ns, ns_per_day) == day) : (end += 1)
+                tierKey(tier, self.manifest.segments[end].max_tx_ns) == day) : (end += 1)
             {}
-            if (day < today and end - start >= 2) {
+            if (day < current and end - start >= 2) {
                 try self.mergeSegments(start, end);
                 freed += end - start - 1;
                 start += 1;
@@ -1200,7 +1475,7 @@ pub const StoreWriter = struct {
     /// adjacent pair spanning the fewest tx_seqs, so repeated calls stay
     /// balanced instead of rewriting one ever-growing segment.
     fn makeRoomInManifest(self: *StoreWriter) StoreError!void {
-        if (try self.compactFinishedDays(@intCast(sys.nanoTimestamp())) > 0) return;
+        if (try self.compactFinishedDays(self.fs.nowNs()) > 0) return;
         const segs = self.manifest.segments[0..self.manifest.seg_count];
         if (segs.len < 2) return error.TooManySegments;
         var best: usize = 0;
@@ -1240,6 +1515,10 @@ pub const StoreWriter = struct {
         var remap: std.ArrayListUnmanaged(u32) = .empty;
         defer remap.deinit(gpa);
 
+        var src: std.ArrayListUnmanaged(i64) = .empty;
+        defer src.deinit(gpa);
+        var clock_flag: u32 = fmt.SEG_FLAG_SERVER_TX_NS;
+
         var min_ns: i64 = std.math.maxInt(i64);
         var max_ns: i64 = std.math.minInt(i64);
         var min_seq: u64 = std.math.maxInt(u64);
@@ -1248,23 +1527,22 @@ pub const StoreWriter = struct {
         for (self.manifest.segments[start..end]) |entry| {
             var pbuf: [sys.max_path_bytes]u8 = undefined;
             const path = try formatSegPath(&pbuf, self.dir, entry.seg_id, "sealed");
-            const fd = sys.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return error.OpenFailed;
-            const st = sys.fstat(fd) catch {
-                sys.close(fd);
-                return error.OpenFailed;
-            };
-            const len: usize = @intCast(st.size);
-            const rc = linux.mmap(null, len, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0);
-            sys.close(fd);
-            if (isErr(rc)) return error.MmapFailed;
-            const base: [*]align(fmt.PAGE_SIZE) u8 = @ptrFromInt(rc);
-            defer _ = linux.munmap(base, len);
+            const m = try self.mapSealed(path);
+            defer self.fs.unmap(m);
+            const base = m.ptr;
+            const len = m.len;
 
             const shdr: *const fmt.SegmentHeader = @ptrCast(base);
             if (len < fmt.PAGE_SIZE or shdr.state != fmt.SEG_STATE_SEALED) return error.CorruptSegment;
             const s_tlog: []const fmt.Datom = @as([*]const fmt.Datom, @ptrCast(@alignCast(base + @as(usize, @intCast(shdr.tlog_off)))))[0..@intCast(shdr.datom_count)];
             const s_arena: []const u8 = (base + @as(usize, @intCast(shdr.arena_off)))[0..@intCast(shdr.arena_used)];
             const s_dict: []const fmt.DictSlot = @as([*]const fmt.DictSlot, @ptrCast(@alignCast(base + @as(usize, @intCast(shdr.dict_off)))))[0..shdr.dict_count];
+            clock_flag &= shdr.flags;
+            if (sealedSrc(shdr, base, len)) |s| {
+                src.appendSlice(gpa, s) catch return error.OutOfMemory;
+            } else {
+                src.appendNTimes(gpa, 0, s_tlog.len) catch return error.OutOfMemory;
+            }
 
             remap.clearRetainingCapacity();
             for (s_dict) |ds| {
@@ -1317,8 +1595,9 @@ pub const StoreWriter = struct {
 
         const new_id = self.manifest.next_seg_id;
         self.manifest.next_seg_id += 1;
-        try self.writeSealedFile(new_id, tlog.items, arena.items, dict.items, min_ns, max_ns, min_seq, max_seq);
+        try self.writeSealedFile(new_id, tlog.items, src.items, clock_flag, arena.items, dict.items, min_ns, max_ns, min_seq, max_seq);
 
+        const before = self.manifest;
         var old_ids: [fmt.MAX_MANIFEST_SEGS]u64 = undefined;
         const removed = end - start;
         for (self.manifest.segments[start..end], 0..) |e, i| old_ids[i] = e.seg_id;
@@ -1333,12 +1612,12 @@ pub const StoreWriter = struct {
         std.mem.copyForwards(fmt.ManifestSegEntry, self.manifest.segments[start + 1 .. count - removed + 1], self.manifest.segments[end..count]);
         @memset(self.manifest.segments[count - removed + 1 .. count], std.mem.zeroes(fmt.ManifestSegEntry));
         self.manifest.seg_count = @intCast(count - removed + 1);
-        try self.persistManifest();
+        try self.persistManifest(&before);
 
         for (old_ids[0..removed]) |sid| {
             var ubuf: [sys.max_path_bytes]u8 = undefined;
             const upath = formatSegPath(&ubuf, self.dir, sid, "sealed") catch continue;
-            sys.unlink(upath) catch {};
+            self.fs.unlink(upath) catch {};
         }
     }
 };
@@ -1354,6 +1633,23 @@ fn appendAligned(gpa: std.mem.Allocator, arena: *std.ArrayListUnmanaged(u8), byt
     @memset(arena.items[old_len..off], 0);
     arena.appendSlice(gpa, bytes) catch return error.OutOfMemory;
     return off;
+}
+
+const TimedDatom = struct {
+    d: fmt.Datom,
+    src: i64,
+    fn less(_: void, a: TimedDatom, b: TimedDatom) bool {
+        return tlogLess({}, a.d, b.d);
+    }
+};
+
+/// The producer-time column of a sealed segment that has one.
+pub fn sealedSrc(hdr: *const fmt.SegmentHeader, base: [*]align(fmt.PAGE_SIZE) const u8, len: usize) ?[]const i64 {
+    if (hdr.flags & fmt.SEG_FLAG_PRODUCER_NS == 0) return null;
+    const off: usize = @intCast(hdr.src_off);
+    const n: usize = @intCast(hdr.datom_count);
+    if (off % 8 != 0 or off + n * @sizeOf(i64) > len) return null;
+    return @as([*]const i64, @ptrCast(@alignCast(base + off)))[0..n];
 }
 
 fn tlogLess(_: void, a: fmt.Datom, b: fmt.Datom) bool {

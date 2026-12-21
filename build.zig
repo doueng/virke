@@ -12,10 +12,14 @@ const std = @import("std");
 //   sim    deterministic simulation substrate (clock, PRNG, transport, trace,
 //          double-run determinism gate, ddmin shrinker); routes sys with -Dsim=true
 //
+//   runtime_ctx  live vs sandboxed system paths (/run, BPF fs, user runtime dir)
+//   malm_rt      the shared Malm runtime (malm emit-rt), for --rt malm_rt
+//
 // and virke-guard, which fails a project that reaches into another
-// project's source (tools/guard.zig). A consumer adds virke to build.zig.zon
-// (zig fetch --save git+https://...#<commit>), imports a module and runs the
-// guard with its tests:
+// project's source or spells out a live system path (tools/guard.zig).
+// A consumer adds virke to build.zig.zon (zig fetch --save
+// git+https://...#<commit>), imports a module and runs the guard with its
+// tests (guardWith for --allow-live files):
 //
 //   const virke = b.dependency("virke", .{ .target = target, .optimize = optimize });
 //   mod.addImport("sys", virke.module("sys"));
@@ -46,15 +50,27 @@ pub fn build(b: *std.Build) void {
     sim_options.addOption(bool, "sim", sim);
 
     // A module joins only when two or more projects use it.
-    const modules = [_]struct { name: []const u8, root: []const u8, deps: []const []const u8 = &.{} }{
+    // `tests` are the test files beyond test/<name>_test.zig, and
+    // `test_deps` what tests import that the module itself does not.
+    const modules = [_]struct {
+        name: []const u8,
+        root: []const u8,
+        deps: []const []const u8 = &.{},
+        tests: []const []const u8 = &.{},
+        test_deps: []const []const u8 = &.{},
+    }{
         .{ .name = "sys", .root = "src/sys.zig" },
         .{ .name = "alloc", .root = "src/alloc.zig" },
         .{ .name = "perf", .root = "src/perf.zig" },
         .{ .name = "bench", .root = "src/bench.zig", .deps = &.{ "alloc", "perf" } },
         .{ .name = "trace", .root = "src/trace.zig" },
         .{ .name = "sgtg2", .root = "src/sgtg2.zig" },
-        .{ .name = "facts", .root = "src/facts.zig", .deps = &.{"sys"} },
         .{ .name = "sim", .root = "src/sim.zig", .deps = &.{ "sys", "alloc" } },
+        .{ .name = "facts", .root = "src/facts.zig", .deps = &.{"sys"}, .tests = &.{ "test/facts_dst_test.zig", "test/facts_memfd_test.zig" }, .test_deps = &.{"sim"} },
+        // Explicit live vs sandboxed system paths (/run, BPF fs, the user runtime dir).
+        .{ .name = "runtime_ctx", .root = "src/runtime_ctx.zig", .deps = &.{"sys"} },
+        // malm emit-rt's output: the helpers Malm modules import with --rt malm_rt.
+        .{ .name = "malm_rt", .root = "src/malm_rt.zig", .test_deps = &.{"sys"} },
     };
 
     const test_step = b.step("test", "every module's tests and the guard's");
@@ -80,17 +96,21 @@ pub fn build(b: *std.Build) void {
         // needs libc and C++, so its tests link libc only.
         for ([_]bool{ true, false }) |libc| {
             if (tracy and !libc and std.mem.eql(u8, m.name, "trace")) continue;
-            const test_mod = b.createModule(.{
-                .root_source_file = b.path(b.fmt("test/{s}_test.zig", .{m.name})),
-                .target = target,
-                .optimize = optimize,
-                .link_libc = libc,
-                .imports = &.{.{ .name = m.name, .module = mod }},
-            });
-            for (m.deps) |d| test_mod.addImport(d, b.modules.get(d).?);
-            const t = b.addTest(.{ .root_module = test_mod });
-            t.linkage = .static;
-            test_step.dependOn(&b.addRunArtifact(t).step);
+            const main_test = b.fmt("test/{s}_test.zig", .{m.name});
+            for ([_][]const []const u8{ &.{main_test}, m.tests }) |files| for (files) |file| {
+                const test_mod = b.createModule(.{
+                    .root_source_file = b.path(file),
+                    .target = target,
+                    .optimize = optimize,
+                    .link_libc = libc,
+                    .imports = &.{.{ .name = m.name, .module = mod }},
+                });
+                for (m.deps) |d| test_mod.addImport(d, b.modules.get(d).?);
+                for (m.test_deps) |d| if (test_mod.import_table.get(d) == null) test_mod.addImport(d, b.modules.get(d).?);
+                const t = b.addTest(.{ .root_module = test_mod });
+                t.linkage = .static;
+                test_step.dependOn(&b.addRunArtifact(t).step);
+            };
         }
     }
 
@@ -130,6 +150,7 @@ pub fn build(b: *std.Build) void {
         "import: src/main.zig: \"../../other/clj/core.clj\" is outside the project",
         "build: build.zig: \"../snabb/runtime/main.zig\" names another checkout",
         "copy: src/sys.zig: repeats virke's sys.zig",
+        "live: src/main.zig: \"/run/user/1000/virke-facts/factd.sock\" is a live system path",
     }) |want| reaching.expectStdErrMatch(want);
     test_step.dependOn(&reaching.step);
 }
@@ -138,11 +159,26 @@ pub fn build(b: *std.Build) void {
 /// project's test step. `allow_paths` lists build.zig.zon path dependencies
 /// still allowed while a project moves to pinned packages.
 pub fn guard(b: *std.Build, virke: *std.Build.Dependency, allow_paths: []const []const u8) *std.Build.Step {
+    return guardWith(b, virke, .{ .allow_paths = allow_paths });
+}
+
+pub const GuardOptions = struct {
+    /// build.zig.zon path dependencies still allowed (see guard).
+    allow_paths: []const []const u8 = &.{},
+    /// Files, from the project root, that may spell out live system paths
+    /// (/run, /sys/fs/bpf) besides runtime_ctx.zig and paths.zig, while a
+    /// project moves them onto virke's runtime_ctx.
+    allow_live: []const []const u8 = &.{},
+};
+
+/// guard with every option.
+pub fn guardWith(b: *std.Build, virke: *std.Build.Dependency, o: GuardOptions) *std.Build.Step {
     const run = b.addRunArtifact(virke.artifact("virke-guard"));
     run.setName("virke-guard");
     run.addDirectoryArg(b.path("."));
     run.addDirectoryArg(virke.path("src"));
-    for (allow_paths) |p| run.addArgs(&.{ "--allow-path", p });
+    for (o.allow_paths) |p| run.addArgs(&.{ "--allow-path", p });
+    for (o.allow_live) |p| run.addArgs(&.{ "--allow-live", p });
     // Its input is the whole tree, so it runs every time; it takes milliseconds.
     run.has_side_effects = true;
     return &run.step;

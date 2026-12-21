@@ -15,6 +15,10 @@ const alloc = @import("alloc");
 
 pub const enabled = sys.sim_enabled;
 
+const sim_fs = @import("sim_fs.zig");
+pub const SimFs = sim_fs.SimFs;
+pub const SimFsStats = sim_fs.Stats;
+
 /// Virtual monotonic + wall clock. Zero clock_gettime / nanosleep syscalls in sim mode.
 /// Wall clock tracks monotonic + fixed epoch offset, with optional NTP step/slew faults.
 pub const SimClock = struct {

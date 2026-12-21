@@ -545,7 +545,7 @@ pub fn execveZ(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*
 pub const WaitPidResult = struct { pid: pid_t, status: u32 };
 
 pub fn waitpid(pid: pid_t, flags: u32) WaitPidResult {
-    var status: if (@import("builtin").link_libc) c_int else u32 = undefined;
+    var status: if (@import("builtin").link_libc) c_int else i32 = undefined;
     while (true) {
         const rc = system.waitpid(pid, &status, @intCast(flags));
         switch (posix.errno(rc)) {

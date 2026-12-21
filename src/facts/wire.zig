@@ -10,6 +10,7 @@ const posix = std.posix;
 const sys = @import("sys");
 const fmt = @import("format.zig");
 const store = @import("store.zig");
+const ring = @import("ring.zig");
 
 pub const WIRE_MAGIC: u32 = 0x57464246; // "FBFW"
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -22,6 +23,10 @@ pub const WireOp = enum(u16) {
     forget_entity = 5, // payload: u64 entity_id -> returns removed_count
     prune_older = 6, // payload: i64 cutoff_ns -> returns pruned_segments
     subscribe = 7, // keep socket open; server pushes WireNotify on new commits
+    /// payload: u16 producer -> WireReply carrying a memfd ring in SCM_RIGHTS.
+    /// The connection stays open for the ring's life; its close is the
+    /// producer's goodbye, so factd can drain and drop the ring.
+    ring_attach = 8,
 };
 
 pub const WireHeader = extern struct {
@@ -313,6 +318,146 @@ pub fn clientSeal(sock_path: []const u8) WireError!void {
     try readExactSock(fd, std.mem.asBytes(&rep));
     if (rep.magic != WIRE_MAGIC) return error.BadMagic;
     if (rep.status != 0) return error.ServerError;
+}
+
+/// One fd in the control message: header, then the fd padded to cmsg_align.
+const FdCmsg = extern struct {
+    hdr: linux.cmsghdr,
+    fd: sys.fd_t,
+    _pad: u32 = 0,
+};
+comptime {
+    std.debug.assert(@sizeOf(FdCmsg) == @sizeOf(linux.cmsghdr) + std.mem.alignForward(usize, @sizeOf(sys.fd_t), linux.cmsg_align));
+}
+
+/// Sends `bytes` with `fd` riding on their first byte.
+fn sendWithFd(sock: sys.socket_t, bytes: []const u8, fd: sys.fd_t) WireError!void {
+    var iov = [1]posix.iovec_const{.{ .base = bytes.ptr, .len = bytes.len }};
+    var cm: FdCmsg = .{
+        .hdr = .{ .len = @sizeOf(linux.cmsghdr) + @sizeOf(sys.fd_t), .level = linux.SOL.SOCKET, .type = linux.SCM.RIGHTS },
+        .fd = fd,
+    };
+    const msg: linux.msghdr_const = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &cm, .controllen = @sizeOf(FdCmsg), .flags = 0 };
+    const sent = while (true) {
+        const rc = linux.sendmsg(sock, &msg, linux.MSG.NOSIGNAL);
+        switch (linux.errno(rc)) {
+            .SUCCESS => break rc,
+            .INTR => continue,
+            else => return error.IoFailed,
+        }
+    };
+    // A short send already carried the fd; only the rest of the bytes remain.
+    if (sent < bytes.len) try writeAllSock(sock, bytes[sent..]);
+}
+
+/// Fills `out`, returning the fd that arrived with it, if any. Extra fds a
+/// peer stuffs in are closed rather than leaked into this process.
+fn recvWithFd(sock: sys.socket_t, out: []u8) WireError!?sys.fd_t {
+    var iov = [1]posix.iovec{.{ .base = out.ptr, .len = out.len }};
+    var ctl: [4]FdCmsg align(@alignOf(linux.cmsghdr)) = undefined;
+    var msg: linux.msghdr = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &ctl, .controllen = @sizeOf(@TypeOf(ctl)), .flags = 0 };
+    const n = while (true) {
+        const rc = linux.recvmsg(sock, &msg, linux.MSG.CMSG_CLOEXEC);
+        switch (linux.errno(rc)) {
+            .SUCCESS => break rc,
+            .INTR => continue,
+            else => return error.IoFailed,
+        }
+    };
+    var got: ?sys.fd_t = null;
+    var off: usize = 0;
+    const ctl_bytes = std.mem.asBytes(&ctl)[0..msg.controllen];
+    while (off + @sizeOf(linux.cmsghdr) <= ctl_bytes.len) {
+        var h: linux.cmsghdr = undefined;
+        @memcpy(std.mem.asBytes(&h), ctl_bytes[off..][0..@sizeOf(linux.cmsghdr)]);
+        if (h.len < @sizeOf(linux.cmsghdr) or off + h.len > ctl_bytes.len) break;
+        if (h.level == linux.SOL.SOCKET and h.type == linux.SCM.RIGHTS) {
+            const fds = ctl_bytes[off + @sizeOf(linux.cmsghdr) .. off + h.len];
+            var i: usize = 0;
+            while (i + @sizeOf(sys.fd_t) <= fds.len) : (i += @sizeOf(sys.fd_t)) {
+                const fd = std.mem.readInt(i32, fds[i..][0..4], .little);
+                if (got == null) got = fd else sys.close(fd);
+            }
+        }
+        off += std.mem.alignForward(usize, h.len, linux.cmsg_align);
+    }
+    errdefer if (got) |fd| sys.close(fd);
+    if (n == 0) return error.IoFailed;
+    if (n < out.len) try readExactSock(sock, out[n..]);
+    return got;
+}
+
+/// A producer's memfd ring and the connection that keeps factd's end alive.
+pub const AttachedRing = struct {
+    ring: ring.SpscRing,
+    sock: sys.socket_t,
+
+    /// Closing the socket is the signal factd tears the ring down on; a
+    /// producer that dies instead sends the same signal through the kernel.
+    pub fn close(self: *AttachedRing) void {
+        self.ring.close();
+        if (self.sock >= 0) sys.close(self.sock);
+        self.sock = -1;
+    }
+};
+
+/// Producer side of the connect-time handoff. A factd that predates
+/// ring_attach answers with an error or hangs up, and the producer falls
+/// back to a named ring (SpscRing.openOrCreate).
+pub fn clientAttachRing(sock_path: []const u8, producer: fmt.Producer) WireError!AttachedRing {
+    const sock = try connectUnix(sock_path);
+    errdefer sys.close(sock);
+    var body: [2]u8 = undefined;
+    std.mem.writeInt(u16, &body, @backingInt(producer), .little);
+    try sendFrame(sock, .ring_attach, 0, &body);
+    var rep: WireReply = undefined;
+    const fd = (try recvWithFd(sock, std.mem.asBytes(&rep))) orelse return error.ServerError;
+    errdefer sys.close(fd);
+    if (rep.magic != WIRE_MAGIC) return error.BadMagic;
+    if (rep.status != 0) return error.ServerError;
+    const r = ring.SpscRing.fromMemfd(fd) catch return error.ServerError;
+    return .{ .ring = r, .sock = sock };
+}
+
+/// factd's end of one handed-over ring.
+pub const RingPeer = struct {
+    ring: ring.SpscRing,
+    conn: sys.socket_t,
+
+    /// True once the producer closed its connection or died. It can no
+    /// longer write, so one more drain empties the ring for good.
+    pub fn peerGone(self: *const RingPeer) bool {
+        var pfd = [1]linux.pollfd{.{ .fd = self.conn, .events = linux.POLL.IN }};
+        const rc = linux.poll(&pfd, 1, 0);
+        if (linux.errno(rc) != .SUCCESS) return true;
+        if (rc == 0) return false;
+        if (pfd[0].revents & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL) != 0) return true;
+        // Readable with no hangup is EOF, or bytes from a producer speaking
+        // out of turn on a channel that carries no more frames; factd hangs
+        // up on both.
+        var b: [1]u8 = undefined;
+        const n = linux.recvfrom(self.conn, &b, 1, linux.MSG.PEEK | linux.MSG.DONTWAIT, null, null);
+        return linux.errno(n) != .AGAIN;
+    }
+
+    pub fn close(self: *RingPeer) void {
+        self.ring.close();
+        if (self.conn >= 0) sys.close(self.conn);
+        self.conn = -1;
+    }
+};
+
+/// Serves a ring_attach frame on `conn`: a fresh memfd ring for this
+/// connection alone, handed over before the reply's first byte. On success
+/// the RingPeer owns `conn`.
+pub fn serveRingAttach(conn: sys.socket_t, body: []const u8) WireError!RingPeer {
+    if (body.len != 2) return error.BadChecksum;
+    const producer: fmt.Producer = @fromBackingInt(@intCast(std.mem.readInt(u16, body[0..2], .little)));
+    var r = ring.SpscRing.createMemfd(producer) catch return error.IoFailed;
+    errdefer r.close();
+    const rep = WireReply{ .magic = WIRE_MAGIC, .status = 0, .val0 = @backingInt(producer), .val1 = ring.RING_TOTAL_SIZE };
+    try sendWithFd(conn, std.mem.asBytes(&rep), r.fd);
+    return .{ .ring = r, .conn = conn };
 }
 
 /// Resolves default paths for virke.facts state & runtime directories.

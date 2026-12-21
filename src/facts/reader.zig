@@ -9,6 +9,7 @@ const linux = std.os.linux;
 const sys = @import("sys");
 const fmt = @import("format.zig");
 const store = @import("store.zig");
+const fsmod = @import("fs.zig");
 
 pub const ReaderError = error{
     OpenFailed,
@@ -92,38 +93,41 @@ pub const MappedSegment = struct {
     hdr: *const fmt.SegmentHeader,
     /// Optional opaque pointer for consumer-attached LUT (e.g. snabb's kw_lut).
     user_ctx: usize = 0,
+    fs: fsmod.Fs = fsmod.real,
 
     pub fn mapFile(path: []const u8, seg_id: u64, is_hot: bool, verify_crc: bool) ReaderError!MappedSegment {
-        const fd = sys.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return error.OpenFailed;
-        defer sys.close(fd);
-        const st = sys.fstat(fd) catch return error.OpenFailed;
-        if (st.size < @as(i64, @intCast(fmt.PAGE_SIZE))) return error.CorruptSegment;
-        const len: usize = @intCast(st.size);
+        return mapFileFs(fsmod.real, path, seg_id, is_hot, verify_crc);
+    }
 
-        const rc = linux.mmap(null, len, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0);
-        if (isErr(rc)) return error.MmapFailed;
-        const base: [*]align(fmt.PAGE_SIZE) const u8 = @ptrFromInt(rc);
-        _ = linux.madvise(@constCast(base), len, fmt.MADV_NOHUGEPAGE);
+    pub fn mapFileFs(fs: fsmod.Fs, path: []const u8, seg_id: u64, is_hot: bool, verify_crc: bool) ReaderError!MappedSegment {
+        const fd = fs.open(path, .read) catch return error.OpenFailed;
+        defer fs.close(fd);
+        const size = fs.size(fd) catch return error.OpenFailed;
+        if (size < fmt.PAGE_SIZE) return error.CorruptSegment;
+        const len: usize = @intCast(size);
+
+        const mapped = fs.map(fd, len, false) catch return error.MmapFailed;
+        const base: [*]align(fmt.PAGE_SIZE) const u8 = mapped.ptr;
 
         const hdr: *const fmt.SegmentHeader = @ptrCast(base);
         if (!std.mem.eql(u8, &hdr.magic, &fmt.SEG_MAGIC) or hdr.version != fmt.FORMAT_VERSION) {
-            _ = linux.munmap(@constCast(base), len);
+            fs.unmap(mapped);
             return error.CorruptSegment;
         }
         if (!is_hot) {
             if (hdr.state != fmt.SEG_STATE_SEALED) {
-                _ = linux.munmap(@constCast(base), len);
+                fs.unmap(mapped);
                 return error.CorruptSegment;
             }
             if (verify_crc) {
                 var hdr_copy = hdr.*;
                 hdr_copy.header_crc32 = 0;
                 if (fmt.crc32c(std.mem.asBytes(&hdr_copy)) != hdr.header_crc32) {
-                    _ = linux.munmap(@constCast(base), len);
+                    fs.unmap(mapped);
                     return error.CorruptSegment;
                 }
                 if (fmt.crc32c(base[fmt.PAGE_SIZE..len]) != hdr.file_crc32) {
-                    _ = linux.munmap(@constCast(base), len);
+                    fs.unmap(mapped);
                     return error.CorruptSegment;
                 }
             }
@@ -135,12 +139,25 @@ pub const MappedSegment = struct {
             .base = base,
             .len = len,
             .hdr = hdr,
+            .fs = fs,
         };
+    }
+
+    /// What the producer stamped on T-log datom `i` (0 where it stamped
+    /// nothing, or when the segment predates the column); tx_ns is the
+    /// store's own clock when the segment has SEG_FLAG_SERVER_TX_NS.
+    pub fn producerNs(self: *const MappedSegment, i: usize) i64 {
+        if (self.hdr.flags & fmt.SEG_FLAG_PRODUCER_NS == 0) return 0;
+        const off: usize = @intCast(self.hdr.src_off);
+        const n: usize = @intCast(self.hdr.max_datoms);
+        const cap = if (self.is_hot) n else @as(usize, @intCast(self.hdr.datom_count));
+        if (i >= cap or off + (i + 1) * @sizeOf(i64) > self.len) return 0;
+        return @as([*]const i64, @ptrCast(@alignCast(self.base + off)))[i];
     }
 
     pub fn unmap(self: *MappedSegment) void {
         if (self.len > 0) {
-            _ = linux.munmap(@constCast(self.base), self.len);
+            self.fs.unmap(@constCast(self.base)[0..self.len]);
             self.len = 0;
         }
     }
@@ -339,13 +356,19 @@ pub const StoreReader = struct {
     sealed: std.ArrayListUnmanaged(MappedSegment) = .empty,
     hot: ?MappedSegment = null,
     verify_crc_on_open: bool = false,
+    fs: fsmod.Fs = fsmod.real,
 
     pub fn open(gpa: std.mem.Allocator, dir: []const u8) ReaderError!StoreReader {
+        return openFs(gpa, dir, fsmod.real);
+    }
+
+    pub fn openFs(gpa: std.mem.Allocator, dir: []const u8, fs: fsmod.Fs) ReaderError!StoreReader {
         const dir_copy = gpa.dupe(u8, dir) catch return error.OutOfMemory;
         errdefer gpa.free(dir_copy);
         var self = StoreReader{
             .gpa = gpa,
             .dir = dir_copy,
+            .fs = fs,
         };
         try self.refresh();
         return self;
@@ -369,7 +392,7 @@ pub const StoreReader = struct {
     /// Reloads manifest.bin if its generation advanced; maps newly sealed segments
     /// and the current hot segment while preserving already-mapped segments.
     pub fn refresh(self: *StoreReader) ReaderError!void {
-        const loaded = (store.loadManifestSlot(self.dir) catch |e| switch (e) {
+        const loaded = (store.loadManifestSlotFs(self.fs, self.dir) catch |e| switch (e) {
             error.CorruptManifest => return error.CorruptManifest,
             error.PathTooLong => return error.PathTooLong,
             else => return error.OpenFailed,
@@ -398,7 +421,7 @@ pub const StoreReader = struct {
             } else {
                 var pbuf: [sys.max_path_bytes]u8 = undefined;
                 const path = store.formatSegPath(&pbuf, self.dir, me.seg_id, "sealed") catch return error.PathTooLong;
-                const seg = MappedSegment.mapFile(path, me.seg_id, false, self.verify_crc_on_open) catch continue;
+                const seg = MappedSegment.mapFileFs(self.fs, path, me.seg_id, false, self.verify_crc_on_open) catch continue;
                 next_sealed.append(self.gpa, seg) catch return error.OutOfMemory;
             }
         }
@@ -416,7 +439,7 @@ pub const StoreReader = struct {
             }
             var hbuf: [sys.max_path_bytes]u8 = undefined;
             const hpath = store.formatSegPath(&hbuf, self.dir, loaded.slot.hot_seg_id, "hot") catch return error.PathTooLong;
-            self.hot = MappedSegment.mapFile(hpath, loaded.slot.hot_seg_id, true, false) catch null;
+            self.hot = MappedSegment.mapFileFs(self.fs, hpath, loaded.slot.hot_seg_id, true, false) catch null;
         }
 
         self.manifest_gen = loaded.slot.gen;

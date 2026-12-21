@@ -267,10 +267,50 @@ pub const SpscRing = struct {
         if (path.len == 0 or path.len >= sys.max_path_bytes) return error.PathTooLong;
         const fd = sys.open(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0) catch return error.OpenFailed;
         errdefer sys.close(fd);
+        return mapExisting(fd, false);
+    }
 
-        const st = sys.fstat(fd) catch return error.OpenFailed;
-        if (st.size < @as(i64, @intCast(RING_TOTAL_SIZE))) return error.InvalidRing;
+    /// The seals a handed-over ring carries. Either side mapping a file the
+    /// other can shrink would take SIGBUS on its next access past the end,
+    /// so the size is fixed before the fd leaves factd.
+    pub const MEMFD_SEALS: usize = linux.F.SEAL_SHRINK | linux.F.SEAL_GROW | linux.F.SEAL_SEAL;
 
+    /// factd's side of the connect-time handoff: an anonymous ring with no
+    /// name to collide on and no file to orphan. It lives until both the
+    /// producer and factd have closed it, so a producer that dies is torn
+    /// down by the kernel once factd drains and closes its end.
+    pub fn createMemfd(producer: fmt.Producer) RingError!SpscRing {
+        const rc = linux.memfd_create("virke-facts-ring", linux.MFD.CLOEXEC | linux.MFD.ALLOW_SEALING);
+        if (isErr(rc)) return error.OpenFailed;
+        const fd: sys.fd_t = @intCast(rc);
+        errdefer sys.close(fd);
+        sys.ftruncate(fd, RING_TOTAL_SIZE) catch return error.TruncateFailed;
+        if (isErr(linux.fcntl(fd, linux.F.ADD_SEALS, MEMFD_SEALS))) return error.OpenFailed;
+        const base = try mapRing(fd);
+        @memset(base[0..fmt.PAGE_SIZE], 0);
+        const hdr: *RingHeader = @ptrCast(base);
+        hdr.magic = fmt.RING_MAGIC;
+        hdr.version = fmt.FORMAT_VERSION;
+        hdr.producer = @backingInt(producer);
+        hdr.data_size = RING_DATA_SIZE;
+        return .{
+            .hdr = hdr,
+            .data = base + fmt.PAGE_SIZE,
+            .fd = fd,
+            .producer_id = @backingInt(producer),
+            .is_owner = false,
+        };
+    }
+
+    /// The producer's side: maps the ring factd handed over. A fd without
+    /// the seals could be a file someone else can truncate under us.
+    pub fn fromMemfd(fd: sys.fd_t) RingError!SpscRing {
+        const seals = linux.fcntl(fd, linux.F.GET_SEALS, 0);
+        if (isErr(seals) or seals & MEMFD_SEALS != MEMFD_SEALS) return error.InvalidRing;
+        return mapExisting(fd, true);
+    }
+
+    fn mapRing(fd: sys.fd_t) RingError![*]align(fmt.PAGE_SIZE) u8 {
         const rc = linux.mmap(
             null,
             RING_TOTAL_SIZE,
@@ -282,7 +322,13 @@ pub const SpscRing = struct {
         if (isErr(rc)) return error.MmapFailed;
         const base: [*]align(fmt.PAGE_SIZE) u8 = @ptrFromInt(rc);
         _ = linux.madvise(base, RING_TOTAL_SIZE, fmt.MADV_NOHUGEPAGE);
+        return base;
+    }
 
+    fn mapExisting(fd: sys.fd_t, is_owner: bool) RingError!SpscRing {
+        const st = sys.fstat(fd) catch return error.OpenFailed;
+        if (st.size < @as(i64, @intCast(RING_TOTAL_SIZE))) return error.InvalidRing;
+        const base = try mapRing(fd);
         const hdr: *RingHeader = @ptrCast(base);
         if (!std.mem.eql(u8, &hdr.magic, &fmt.RING_MAGIC) or hdr.version != fmt.FORMAT_VERSION or hdr.data_size != RING_DATA_SIZE) {
             _ = linux.munmap(base, RING_TOTAL_SIZE);
@@ -294,7 +340,7 @@ pub const SpscRing = struct {
             .data = base + fmt.PAGE_SIZE,
             .fd = fd,
             .producer_id = hdr.producer,
-            .is_owner = false,
+            .is_owner = is_owner,
         };
     }
 

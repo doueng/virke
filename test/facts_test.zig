@@ -132,6 +132,8 @@ test "store append, seal, EAVT/AVET/T-log/as-of, and pre-hashed leaf read" {
     defer cleanupDir(dir);
 
     const cfg = store.StoreConfig{
+        // These histories are producer-stamped; tx_ns must stay theirs.
+        .tx_clock = .producer,
         .hot_max_datoms = 256,
         .hot_max_arena = 64 * 1024,
         .hot_max_dict = 128,
@@ -210,6 +212,8 @@ test "crash recovery: corrupt hot batch tail and corrupt A/B manifest slot fallb
     defer cleanupDir(dir);
 
     const cfg = store.StoreConfig{
+        // These histories are producer-stamped; tx_ns must stay theirs.
+        .tx_clock = .producer,
         .hot_max_datoms = 128,
         .hot_max_arena = 32 * 1024,
         .hot_max_dict = 64,
@@ -271,6 +275,8 @@ test "physical privacy redaction: forgetEntity removes bytes from disk" {
     defer cleanupDir(dir);
 
     const cfg = store.StoreConfig{
+        // These histories are producer-stamped; tx_ns must stay theirs.
+        .tx_clock = .producer,
         .hot_max_datoms = 128,
         .hot_max_arena = 32 * 1024,
         .hot_max_dict = 64,
@@ -617,6 +623,7 @@ test "PBT: scanTimeRange returns exactly the datoms in [since, until] over hot a
     var reach_nonempty_hit: usize = 0;
     // Segments sealed by older stores keep arrival order and no flag.
     var reach_legacy_out_of_order: usize = 0;
+    var reach_future_history: usize = 0;
 
     for (0..40) |_| {
         var dbuf: [256]u8 = undefined;
@@ -627,7 +634,7 @@ test "PBT: scanTimeRange returns exactly the datoms in [since, until] over hot a
         // Per-case clock shape: what a monotonic producer, a wall-clock one,
         // a test fixture and a mix of them stamp. tx_ns 0 is the store's
         // "stamp it now" value, so the oracle cannot know it and it is not drawn.
-        const shape = r.uintLessThan(u8, 6);
+        const shape = r.uintLessThan(u8, 7);
         const now: i64 = 1_766_000_000 * std.time.ns_per_s;
         const tx = try gpa.alloc(i64, n);
         defer gpa.free(tx);
@@ -641,6 +648,8 @@ test "PBT: scanTimeRange returns exactly the datoms in [since, until] over hot a
                 2 => r.intRangeAtMost(i64, 1, 50_000) * std.time.ns_per_s,
                 3 => if (r.boolean()) now + r.intRangeAtMost(i64, 0, 3600) * std.time.ns_per_s else r.intRangeAtMost(i64, 1, 3000) * std.time.ns_per_s,
                 4 => now + r.intRangeAtMost(i64, 0, 3) * 1000,
+                // A producer clock centuries ahead, as a bad RTC reports.
+                6 => std.math.maxInt(i64) - r.intRangeAtMost(i64, 0, 1 << 60),
                 else => pick(r, i64, &.{ 1, 2, 1000, now - 1, now, now + 1, std.math.maxInt(i64) - 1 }),
             };
             attr_b[i] = r.boolean();
@@ -650,6 +659,8 @@ test "PBT: scanTimeRange returns exactly the datoms in [since, until] over hot a
         const legacy = r.uintLessThan(u8, 3) == 0;
         {
             var w = try store.StoreWriter.open(gpa, dir, .{
+                // These histories are producer-stamped; tx_ns must stay theirs.
+                .tx_clock = .producer,
                 .hot_max_datoms = 256,
                 .hot_max_arena = 64 * 1024,
                 .hot_max_dict = 64,
@@ -728,10 +739,69 @@ test "PBT: scanTimeRange returns exactly the datoms in [since, until] over hot a
                 try std.testing.expectEqual(expect, seen[i + 1]);
             }
         }
+
+        // The same store reopened with the server clock: its stamps follow the
+        // wall clock, however far ahead the producer-stamped history ran.
+        {
+            var w = try store.StoreWriter.open(gpa, dir, .{
+                .hot_max_datoms = 256,
+                .hot_max_arena = 64 * 1024,
+                .hot_max_dict = 64,
+                .hot_max_batches = 64,
+                .fsync_enabled = false,
+            });
+            defer w.close();
+            const before = w.fs.nowNs();
+            const one = [_]store.InputDatom{.{ .tx_ns = 0, .entity = n + 1, .attr_ns = "obs", .attr_name = "load1", .val_kind = .snabb_imm, .val_raw = fmt.snabbMakeFix(0) }};
+            _ = try w.appendBatch(&one, false);
+            const after = w.fs.nowNs();
+            if (n > 0 and std.mem.max(i64, tx) > after) reach_future_history += 1;
+            try std.testing.expect(w.last_tx_ns >= before and w.last_tx_ns <= after);
+        }
     }
+    try std.testing.expect(reach_future_history > 0);
     try std.testing.expect(reach_unsorted_sealed > 0);
     try std.testing.expect(reach_nonempty_hit > 0);
     try std.testing.expect(reach_legacy_out_of_order > 0);
+}
+
+// Property: whatever hot_max_batches a restart brings, every durable record
+// written before or after it reads back. Limits are drawn around the dict
+// log's page size, where the hot file's own capacity and the config differ.
+test "PBT: a restart with another hot_max_batches keeps every durable record" {
+    const seed = pbtSeed();
+    errdefer std.debug.print("batch-limit PBT seed: VIRKE_PBT_SEED={d}\n", .{seed});
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    const gpa = std.testing.allocator;
+    const menu = [_]u32{ 8, 64, 4096, 4097, 8192, 16384 };
+    var reach_past_file: usize = 0;
+    for (0..12) |_| {
+        var dbuf: [256]u8 = undefined;
+        const dir = try makeTempDir(&dbuf, "blim");
+        defer cleanupDir(dir);
+        var total: u64 = 0;
+        var made_with: u32 = 0;
+        for (0..2 + r.uintLessThan(usize, 4)) |_| {
+            const lim = menu[r.uintLessThan(usize, menu.len)];
+            if (made_with == 0) made_with = lim;
+            if (fmt.alignPage(@as(usize, made_with) * 4) / 4 < lim) reach_past_file += 1;
+            var w = try store.StoreWriter.open(gpa, dir, .{ .hot_max_batches = lim, .hot_max_datoms = 1024, .hot_max_arena = 256 * 1024, .hot_max_dict = 64 });
+            defer w.close();
+            for (0..1 + r.uintLessThan(usize, 6)) |_| {
+                total += 1;
+                const one = [_]store.InputDatom{.{ .tx_ns = 0, .entity = total, .attr_ns = "obs", .attr_name = if (r.boolean()) "a" else "b", .val_kind = .snabb_imm, .val_raw = fmt.snabbMakeFix(0) }};
+                _ = try w.appendBatch(&one, true);
+            }
+        }
+        var rd = try reader.StoreReader.open(gpa, dir);
+        defer rd.close();
+        var got: u64 = 0;
+        for (rd.sealed.items) |*sg| got += sg.tlogSlice(sg.watermark().datom_count).len;
+        if (rd.hot) |*h| got += h.tlogSlice(h.watermark().datom_count).len;
+        try std.testing.expectEqual(total, got);
+    }
+    try std.testing.expect(reach_past_file > 0);
 }
 
 // Property: compaction and the manifest cap never change what a reader sees.
@@ -932,6 +1002,8 @@ fn runCompactCase(gpa: std.mem.Allocator, seed: u64, reach: *CompactReach) !void
     try ring.ensureDir0700(dir);
 
     const cfg = store.StoreConfig{
+        // These histories are producer-stamped; tx_ns must stay theirs.
+        .tx_clock = .producer,
         .hot_max_datoms = 64,
         .hot_max_arena = 16 * 1024,
         .hot_max_dict = 32,

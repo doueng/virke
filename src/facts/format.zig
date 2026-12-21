@@ -196,9 +196,12 @@ pub const SegmentHeader = extern struct {
     file_crc32: u32,
     /// SEG_FLAG_* bits. Zero in segments sealed before the flags existed.
     flags: u32,
+    /// Offset of the producer-time column (SEG_FLAG_PRODUCER_NS): one i64 per
+    /// T-log datom, in T-log order. Zero in segments written before it.
+    src_off: u64,
     bloom: [BLOOM_BYTES]u8,
     zones: [MAX_ZONES]ZoneEntry,
-    _page_pad: [PAGE_SIZE - 184 - BLOOM_BYTES - MAX_ZONES * @sizeOf(ZoneEntry)]u8,
+    _page_pad: [PAGE_SIZE - 192 - BLOOM_BYTES - MAX_ZONES * @sizeOf(ZoneEntry)]u8,
 };
 comptime {
     std.debug.assert(@sizeOf(SegmentHeader) == PAGE_SIZE);
@@ -209,6 +212,12 @@ comptime {
 /// arrival order is not time order; segments without the flag (hot ones,
 /// and ones sealed before it) must be scanned whole.
 pub const SEG_FLAG_TLOG_TIME_SORTED: u32 = 1 << 0;
+/// The segment carries the producer-time column at src_off: what each
+/// producer stamped, 0 where it stamped nothing. tx_ns is then the store's.
+pub const SEG_FLAG_PRODUCER_NS: u32 = 1 << 1;
+/// Every tx_ns in the segment was stamped by the store's clock, never by a
+/// producer, so the store can resume its monotone stamps from max_tx_ns.
+pub const SEG_FLAG_SERVER_TX_NS: u32 = 1 << 2;
 
 pub const MAX_MANIFEST_SEGS: usize = 384;
 
