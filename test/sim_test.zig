@@ -386,7 +386,7 @@ test "virke.sys routes clocks, sleep, and AF_UNIX IPC through SimKernel under -D
     sys.sleep(ten_hours_ns);
     try testing.expectEqual(t0 + ten_hours_ns, sys.monotonicNs());
 
-    // AF_UNIX bind / listen / connect / accept / send routed through SimTransport.
+    // AF_UNIX bind / listen / connect / poll / accept / send / read routed through SimTransport.
     var addr: std.os.linux.sockaddr.un = .{ .path = @splat(0) };
     const path = "/run/sim-test.sock";
     @memcpy(addr.path[0..path.len], path);
@@ -401,6 +401,8 @@ test "virke.sys routes clocks, sleep, and AF_UNIX IPC through SimKernel under -D
     defer sys.close(cli);
     try sys.connect(cli, @ptrCast(&addr), addr_len);
 
+    var pfd = [_]std.posix.pollfd{.{ .fd = srv, .events = std.posix.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(usize, 1), try sys.poll(&pfd, 0));
     const acc = try sys.accept(srv, null, null, std.os.linux.SOCK.NONBLOCK);
     defer sys.close(acc);
 
@@ -413,7 +415,7 @@ test "virke.sys routes clocks, sleep, and AF_UNIX IPC through SimKernel under -D
     // Advance virtual clock via sys.sleep so delayed packet arrives.
     sys.sleep(5 * std.time.ns_per_ms);
     var out: [32]u8 = undefined;
-    const n = try k.transport.recv(acc, &out);
+    const n = try sys.read(acc, &out);
     try testing.expectEqualStrings("hello sim", out[0..n]);
 
     // Pipe via sys.pipe2 routes through SimTransport too.
@@ -422,6 +424,6 @@ test "virke.sys routes clocks, sleep, and AF_UNIX IPC through SimKernel under -D
     defer sys.close(pfds[1]);
     try testing.expectEqual(@as(usize, 4), try sys.write(pfds[1], "pipe"));
     sys.sleep(5 * std.time.ns_per_ms);
-    const pn = try k.transport.recv(pfds[0], &out);
+    const pn = try sys.read(pfds[0], &out);
     try testing.expectEqualStrings("pipe", out[0..pn]);
 }

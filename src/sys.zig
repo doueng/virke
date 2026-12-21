@@ -19,6 +19,7 @@ pub const SimHooks = struct {
     nanoTimestamp: *const fn (*anyopaque) i128,
     sleep: *const fn (*anyopaque, u64) void,
     close: *const fn (*anyopaque, fd_t) bool,
+    read: *const fn (*anyopaque, fd_t, []u8) ?(Error!usize),
     write: *const fn (*anyopaque, fd_t, []const u8) ?(Error!usize),
     send: *const fn (*anyopaque, fd_t, []const u8) ?(Error!usize),
     socket: *const fn (*anyopaque, u32, u32, u32) Error!socket_t,
@@ -28,6 +29,7 @@ pub const SimHooks = struct {
     accept: *const fn (*anyopaque, socket_t, ?*sockaddr, ?*socklen_t, u32) ?(Error!socket_t),
     shutdown: *const fn (*anyopaque, socket_t, ShutdownHow) ?(Error!void),
     pipe2: *const fn (*anyopaque, O) Error![2]fd_t,
+    poll: *const fn (*anyopaque, []posix.pollfd, i32) ?(Error!usize),
 };
 
 threadlocal var active_sim_hooks: ?*const SimHooks = null;
@@ -266,6 +268,25 @@ pub fn environZ() [*:null]const ?[*:0]const u8 {
     }
     loadProcEnviron();
     return @ptrCast(&proc_env_ptrs_z);
+}
+
+/// read(2): bytes read, 0 at end of file; error.WouldBlock when a
+/// non-blocking fd has nothing yet.
+pub fn read(fd: fd_t, buf: []u8) Error!usize {
+    std.debug.assert(fd >= 0);
+    if (buf.len == 0) return 0;
+    if (comptime sim_enabled) {
+        if (active_sim_hooks) |h| if (h.read(h.ctx, fd, buf)) |res| return res;
+    }
+    return checkRetry(system.read, .{ fd, buf.ptr, @min(buf.len, 0x7ffff000) });
+}
+
+/// poll(2): how many of fds have revents set; timeout_ms < 0 waits forever.
+pub fn poll(fds: []posix.pollfd, timeout_ms: i32) Error!usize {
+    if (comptime sim_enabled) {
+        if (active_sim_hooks) |h| if (h.poll(h.ctx, fds, timeout_ms)) |res| return res;
+    }
+    return checkRetry(system.poll, .{ fds.ptr, @as(posix.nfds_t, @intCast(fds.len)), timeout_ms });
 }
 
 pub fn write(fd: fd_t, bytes: []const u8) Error!usize {

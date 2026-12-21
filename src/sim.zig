@@ -796,6 +796,29 @@ pub const SimTransport = struct {
         return error.WouldBlock;
     }
 
+    /// poll(2) revents for one simulated fd: IN when accept or recv would not
+    /// block, OUT when the peer has room, HUP after EOF or reset, NVAL when closed.
+    pub fn pollEvents(self: *SimTransport, fd: sys.fd_t, events: i16) i16 {
+        const P = std.posix.POLL;
+        const ep = self.endpointPtr(fd) orelse return P.NVAL;
+        var rev: i16 = 0;
+        switch (ep.state) {
+            .closed => return P.NVAL,
+            .listening => if (ep.accept_queue.items.len > 0) {
+                rev |= P.IN;
+            },
+            .connected => {
+                if (ep.recv_buf.items.len > 0 or ep.recv_eof or ep.recv_reset) rev |= P.IN;
+                if (ep.recv_eof or ep.recv_reset) rev |= P.HUP;
+                if (ep.peer_fd) |pfd| if (self.endpointPtr(pfd)) |peer| {
+                    if (peer.recv_buf.items.len + peer.inflight_bytes < peer.max_recv_buf) rev |= P.OUT;
+                };
+            },
+            .unbound, .bound => {},
+        }
+        return rev & (events | P.HUP | P.ERR | P.NVAL);
+    }
+
     pub fn shutdown(self: *SimTransport, fd: sys.fd_t, how: sys.ShutdownHow) sys.Error!void {
         const ep = self.endpointPtr(fd) orelse return error.InvalidArgument;
         if (ep.state != .connected) return error.SocketNotConnected;
@@ -1456,6 +1479,7 @@ pub const SimKernel = struct {
             .nanoTimestamp = hookNanoTimestamp,
             .sleep = hookSleep,
             .close = hookClose,
+            .read = hookRead,
             .write = hookWrite,
             .send = hookSend,
             .socket = hookSocket,
@@ -1465,6 +1489,7 @@ pub const SimKernel = struct {
             .accept = hookAccept,
             .shutdown = hookShutdown,
             .pipe2 = hookPipe2,
+            .poll = hookPoll,
         };
         self.prev_hooks = sys.bindSimHooks(&self.hooks);
         self.bound = true;
@@ -1500,6 +1525,26 @@ pub const SimKernel = struct {
         if (!SimTransport.isSimFd(fd)) return false;
         fromCtx(ctx).transport.close(fd);
         return true;
+    }
+
+    fn hookRead(ctx: *anyopaque, fd: sys.fd_t, out: []u8) ?(sys.Error!usize) {
+        if (!SimTransport.isSimFd(fd)) return null;
+        return fromCtx(ctx).transport.recv(fd, out);
+    }
+
+    /// Simulated fds only (a mixed set goes to the real poll); never waits,
+    /// since virtual time moves only when the harness steps it.
+    fn hookPoll(ctx: *anyopaque, fds: []std.posix.pollfd, timeout_ms: i32) ?(sys.Error!usize) {
+        _ = timeout_ms;
+        for (fds) |f| if (!SimTransport.isSimFd(f.fd)) return null;
+        const self = fromCtx(ctx);
+        self.transport.deliverDue(self.clock.now_ns) catch |e| return e;
+        var n: usize = 0;
+        for (fds) |*f| {
+            f.revents = self.transport.pollEvents(f.fd, f.events);
+            if (f.revents != 0) n += 1;
+        }
+        return n;
     }
 
     fn hookWrite(ctx: *anyopaque, fd: sys.fd_t, bytes: []const u8) ?(sys.Error!usize) {
