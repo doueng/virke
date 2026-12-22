@@ -1254,6 +1254,8 @@ pub const StoreWriter = struct {
     /// 2. Seals current hot segment if it contains `entity`.
     /// 3. Rewrites every sealed segment whose Bloom filter matches `entity`, physically
     ///    removing all datoms for `entity` from disk, atomically swaps manifest, and unlinks old files.
+    /// On an error before the swap (a segment that cannot be read, a full disk) every sealed
+    /// segment stays as it was, `entity` stays hidden by its tombstone, and the caller may retry.
     pub fn forgetEntity(self: *StoreWriter, entity: u64) StoreError!usize {
         // 1. Emit immediate tombstone for live readers.
         _ = try self.appendBatch(&.{.{
@@ -1282,10 +1284,8 @@ pub const StoreWriter = struct {
         for (self.manifest.segments[0..self.manifest.seg_count]) |seg_entry| {
             var pbuf: [sys.max_path_bytes]u8 = undefined;
             const path = try formatSegPath(&pbuf, self.dir, seg_entry.seg_id, "sealed");
-            const m = self.mapSealed(path) catch |e| switch (e) {
-                error.Crashed => return e,
-                else => continue,
-            };
+            // Skipping a segment here would drop it from the new manifest.
+            const m = try self.mapSealed(path);
             defer self.fs.unmap(m);
             const base = m.ptr;
             const s_src = sealedSrc(@ptrCast(base), base, m.len);

@@ -21,7 +21,8 @@
 //! that suffix, the window between installing a file and pointing at it.
 //! `sync_fail_in` counts down sync calls; the one that reaches zero fails
 //! with Io and copies nothing to disk, as an fdatasync hitting a bad sector
-//! does, and the process lives on.
+//! does, and the process lives on. `map_fail_in` does the same for map calls,
+//! as a process out of address space or memory sees.
 const std = @import("std");
 const sim = @import("sim.zig");
 
@@ -57,6 +58,7 @@ pub const Stats = struct {
     crashes_after_install: u64 = 0,
     dir_rollbacks: u64 = 0,
     sync_errors: u64 = 0,
+    map_errors: u64 = 0,
 };
 
 pub const SimFs = struct {
@@ -76,6 +78,7 @@ pub const SimFs = struct {
     crash_in: ?u64 = null,
     crash_after_rename_to: ?[]const u8 = null,
     sync_fail_in: ?u64 = null,
+    map_fail_in: ?u64 = null,
     stats: Stats = .{},
 
     pub fn init(gpa: std.mem.Allocator, seed: u64, clock: *const sim.SimClock) SimFs {
@@ -262,6 +265,13 @@ pub const SimFs = struct {
         _ = writable;
         const f = try self.file(h);
         if (len > f.len or len == 0) return error.Io;
+        if (self.map_fail_in) |n| {
+            self.map_fail_in = if (n <= 1) null else n - 1;
+            if (n <= 1) {
+                self.stats.map_errors += 1;
+                return error.Io;
+            }
+        }
         // Every mapping of a file starts at buf, so the address finds it.
         self.mappings.put(self.gpa, @intFromPtr(f.buf.ptr), f) catch return error.Io;
         f.maps += 1;

@@ -2,7 +2,8 @@
 //! seals on SimFs: several producers stamp records with their own clocks
 //! (CLOCK_MONOTONIC, wall, none, far future) into SPSC rings, a factd loop
 //! drains them into batches, seals every hour and rolls days and months up,
-//! while the disk fills, the wall clock steps back, the process is killed
+//! forgets an entity now and then (retried until it succeeds, sometimes with
+//! a segment that cannot be mapped), while the disk fills, the wall clock steps back, the process is killed
 //! (also right after a sealed file is installed and before the manifest
 //! names it) and power is cut with pages torn.
 //!
@@ -11,7 +12,8 @@
 //! after a mere process kill, every acknowledged record), nothing that
 //! failed with a disk error, survivors of uncertain batches only as a
 //! prefix, each with the tx_ns the server clock gave it and the producer's
-//! own stamp beside it. A time-range scan over random ranges must return
+//! own stamp beside it. A forget, done or failed, takes no record but the
+//! forgotten entity's, and a done one leaves nothing of that. A time-range scan over random ranges must return
 //! exactly what a linear filter over the oracle returns, and no segment
 //! file may exist that the manifest does not name.
 //!
@@ -57,6 +59,8 @@ const Rec = struct {
     producer_ns: i64,
     tx_ns: i64,
     status: Status,
+    /// A forget of its entity succeeded; it must be gone.
+    forgotten: bool = false,
 };
 
 const Model = struct {
@@ -97,6 +101,10 @@ const Stats = struct {
     batch_limit_changes: u64 = 0,
     rollups_after_sync_error: u64 = 0,
     power_cuts_after_unsynced: u64 = 0,
+    forgets: u64 = 0,
+    forget_map_errors: u64 = 0,
+    /// Forgets that succeeded after a mapping fault failed them.
+    forgets_after_map_error: u64 = 0,
 };
 
 const Sim = struct {
@@ -120,6 +128,12 @@ const Sim = struct {
     died_unsynced: bool = false,
     /// The next crash takes the power with it.
     power_next: bool = false,
+    /// The entity of a forget not yet done; a failure or crash part way may
+    /// leave its record and tombstones or not.
+    forgetting: ?u64 = null,
+    forget_map_failed: bool = false,
+    /// A failed forget may leave replacement segments until the next open.
+    strays: bool = false,
 
     fn wall(s: *Sim) i64 {
         return @intCast(s.clock.nanoTimestamp());
@@ -300,6 +314,63 @@ const Sim = struct {
         try std.testing.expectEqual(before - freed, w.manifest.seg_count);
     }
 
+    /// `facts forget`: starts one now and then, or retries the unfinished one.
+    fn forget(s: *Sim) !void {
+        const recs = s.model.recs.items;
+        const entity = s.forgetting orelse blk: {
+            if (recs.len == 0 or !s.rng.chance(2_000)) return;
+            break :blk switch (s.rng.range(0, 4)) {
+                0 => recs[recs.len - 1].entity, // most likely in the hot segment
+                1 => std.math.maxInt(u64), // never recorded
+                else => recs[s.rng.range(0, recs.len)].entity,
+            };
+        };
+        s.forgetting = entity;
+        const f = s.fsim;
+        const w = s.writer();
+        const last = s.model.last_tx_ns;
+        const tomb_ns = @max(s.wall(), last + 1);
+        const map_errors = f.stats.map_errors;
+        // Any one map call: the fresh hot segment's or a sealed segment's.
+        if (s.rng.chance(500_000)) f.map_fail_in = s.rng.range(1, w.manifest.seg_count + 3);
+        const result = w.forgetEntity(entity);
+        f.map_fail_in = null;
+        if (f.stats.map_errors > map_errors) {
+            s.stats.forget_map_errors += 1;
+            s.forget_map_failed = true;
+        }
+        if (result) |_| {
+            s.model.last_tx_ns = tomb_ns;
+            s.model.markAllDurable();
+            if (s.model.by_entity.fetchRemove(entity)) |kv| recs[kv.value].forgotten = true;
+            s.forgetting = null;
+            s.stats.forgets += 1;
+            if (s.forget_map_failed) s.stats.forgets_after_map_error += 1;
+            s.forget_map_failed = false;
+        } else |e| {
+            s.strays = true;
+            switch (e) {
+                error.NoSpaceLeft => s.stats.enospc_errors += 1,
+                error.MmapFailed => {},
+                // As for a durable append: fatal to factd.
+                error.SyncFailed => {
+                    s.stats.sync_errors += 1;
+                    f.crash();
+                },
+                else => return e,
+            }
+            // The tombstone was stamped or it was not.
+            if (w.last_tx_ns != last) try std.testing.expectEqual(tomb_ns, w.last_tx_ns);
+            s.model.last_tx_ns = w.last_tx_ns;
+        }
+        // The unlinks after a forget swallow a crash.
+        if (f.crashed) return error.Crashed;
+        const crash_in = f.crash_in;
+        f.crash_in = null;
+        defer f.crash_in = crash_in;
+        try s.verify(false);
+    }
+
     /// The process died (and maybe the power): restart until open succeeds,
     /// then hold the store to the oracle.
     fn restart(s: *Sim, power: bool) !void {
@@ -343,7 +414,9 @@ const Sim = struct {
                 else => return e,
             }
         }
+        s.strays = false;
         try s.verify(true);
+        try s.checkNoOrphans();
         // Die again soon, while appends still go to the hot segment made
         // under the old limit, so recovery reads what the new one wrote.
         if (limit_changed) s.fsim.crash_in = s.rng.range(30, 400);
@@ -354,6 +427,8 @@ const Sim = struct {
         got: std.ArrayListUnmanaged(u64) = .empty,
         fail: ?anyerror = null,
         fn cb(self: *Seen, d: reader.ResolvedDatom) bool {
+            // Hidden by its tombstone or not, depending on how far the forget got.
+            if (self.sim.forgetting == d.datom.entity) return true;
             self.got.append(self.sim.gpa, d.datom.entity) catch {
                 self.fail = error.OutOfMemory;
                 return false;
@@ -382,6 +457,7 @@ const Sim = struct {
         for (segs.items) |sg| {
             const tl = sg.tlogSlice(sg.watermark().datom_count);
             for (tl, 0..) |d, i| {
+                if (s.forgetting == d.entity and d.op == .tombstone) continue;
                 const idx = s.model.by_entity.get(d.entity) orelse return error.PhantomRecord;
                 if (present[idx]) return error.DuplicateRecord;
                 present[idx] = true;
@@ -400,6 +476,7 @@ const Sim = struct {
         var kept: usize = 0;
         var gone = false;
         for (s.model.recs.items, present) |r, here| {
+            if (r.forgotten or s.forgetting == r.entity) continue;
             if (r.status == .durable or (r.status == .acked and !s.last_failure_power) or !after_restart) {
                 if (!here) {
                     std.debug.print("lost {s} record entity={x} tx_ns={d} after_restart={} h={d}\n", .{ @tagName(r.status), r.entity, r.tx_ns, after_restart, s.stats.hours });
@@ -416,7 +493,7 @@ const Sim = struct {
         for (s.model.recs.items, present) |r, here| {
             if (!here) {
                 _ = s.model.by_entity.remove(r.entity);
-                if (r.status != .maybe) s.stats.lost_unsynced += 1;
+                if (r.status != .maybe and !r.forgotten and s.forgetting != r.entity) s.stats.lost_unsynced += 1;
                 continue;
             }
             var rr = r;
@@ -434,7 +511,6 @@ const Sim = struct {
         s.model.last_tx_ns = @max(w.last_tx_ns, if (out > 0) s.model.recs.items[out - 1].tx_ns else 0);
         try std.testing.expectEqual(s.model.last_tx_ns, w.last_tx_ns);
 
-        try s.checkNoOrphans();
         try s.checkTimeScans(&rd);
     }
 
@@ -491,6 +567,7 @@ const Sim = struct {
             for (recs) |r| {
                 if (r.tx_ns < since or r.tx_ns > until) continue;
                 if (attr) |p| if (r.producer != p + 1) continue;
+                if (s.forgetting == r.entity) continue;
                 try want.append(s.gpa, r.entity);
             }
             std.mem.sort(u64, seen.got.items, {}, std.sort.asc(u64));
@@ -509,6 +586,7 @@ const Sim = struct {
             s.produce();
             try s.drainAndAppend();
         }
+        try s.forget();
         const to_boundary = hour - s.clock.monotonicNs() % hour;
         s.clock.advanceBy(to_boundary);
         try s.seal();
@@ -602,6 +680,7 @@ fn runDst(gpa: std.mem.Allocator, seed: u64, hours: u64) !Stats {
     fsim.crash_after_rename_to = null;
     try s.seal();
     try s.verify(false);
+    if (!s.strays) try s.checkNoOrphans();
     try s.restart(true);
     // Entries spanning more than three weeks are month roll-ups.
     for (s.writer().manifest.segments[0..s.writer().manifest.seg_count]) |sg| {
@@ -612,8 +691,8 @@ fn runDst(gpa: std.mem.Allocator, seed: u64, hours: u64) !Stats {
     out.torn_pages = fsim.stats.torn_pages;
     out.crashes_after_install = fsim.stats.crashes_after_install;
     std.debug.print(
-        "facts DST seed={d}: {d}h, {d} seals, {d} records kept, {d} restarts ({d} power cuts, {d} after a sealed install), {d} torn pages, {d} ENOSPC errors, {d} sync errors ({d} in seals), {d} batch-limit changes, {d} unsynced lost, {d} uncertain kept, {d} wall steps back, {d} month roll-ups, {d} scans, max {d} manifest entries\n",
-        .{ seed, out.hours, out.seals, out.records, out.restarts, out.power_losses, out.crashes_after_install, out.torn_pages, out.enospc_errors, out.sync_errors, out.seal_sync_errors, out.batch_limit_changes, out.lost_unsynced, out.uncertain_kept, out.wall_steps_back, out.month_rollups, out.queries, out.max_segs },
+        "facts DST seed={d}: {d}h, {d} seals, {d} records kept, {d} restarts ({d} power cuts, {d} after a sealed install), {d} torn pages, {d} ENOSPC errors, {d} sync errors ({d} in seals), {d} batch-limit changes, {d} unsynced lost, {d} uncertain kept, {d} wall steps back, {d} month roll-ups, {d} forgets ({d} mapping faults, {d} done after one), {d} scans, max {d} manifest entries\n",
+        .{ seed, out.hours, out.seals, out.records, out.restarts, out.power_losses, out.crashes_after_install, out.torn_pages, out.enospc_errors, out.sync_errors, out.seal_sync_errors, out.batch_limit_changes, out.lost_unsynced, out.uncertain_kept, out.wall_steps_back, out.month_rollups, out.forgets, out.forget_map_errors, out.forgets_after_map_error, out.queries, out.max_segs },
     );
     return out;
 }
@@ -635,6 +714,9 @@ test "DST: five years of hourly seals from concurrent producers survive crashes,
     try std.testing.expect(st.power_cuts_after_unsynced > 0);
     try std.testing.expect(st.wall_steps_back > 0);
     try std.testing.expect(st.monotonic_stamps > 0);
+    try std.testing.expect(st.forgets > 0);
+    try std.testing.expect(st.forget_map_errors > 0);
+    try std.testing.expect(st.forgets_after_map_error > 0);
     try std.testing.expect(st.month_rollups >= 50);
     // Months roll up, so five years never come near the 384-entry slot.
     try std.testing.expect(st.max_segs < 150);
