@@ -327,7 +327,7 @@ pub const StoreWriter = struct {
         hdr.dict_off = layout.dict_off;
         hdr.eavt_off = layout.checks_off; // BatchCheck log while hot
         hdr.src_off = layout.src_off;
-        hdr.flags = fmt.SEG_FLAG_PRODUCER_NS | (if (self.cfg.tx_clock == .server) fmt.SEG_FLAG_SERVER_TX_NS else 0);
+        hdr.flags = fmt.SEG_FLAG_PRODUCER_NS_V2 | (if (self.cfg.tx_clock == .server) fmt.SEG_FLAG_SERVER_TX_NS else 0);
         hdr.max_datoms = self.cfg.hot_max_datoms;
         hdr.max_arena = self.cfg.hot_max_arena;
         hdr.max_dict = self.cfg.hot_max_dict;
@@ -590,10 +590,11 @@ pub const StoreWriter = struct {
     /// The producer-time column of a hot segment that has one: an i64 per
     /// datom slot, written with the datom and covered by its batch CRC.
     fn hotSrcColumn(hdr: *const fmt.SegmentHeader, base: [*]align(fmt.PAGE_SIZE) u8, len: usize) ?[]i64 {
-        if (hdr.flags & fmt.SEG_FLAG_PRODUCER_NS == 0) return null;
-        const off: usize = @intCast(hdr.src_off);
+        const src_off = fmt.segmentSrcOff(hdr);
+        if (src_off < fmt.PAGE_SIZE) return null;
+        const off: usize = @intCast(src_off);
         const n: usize = @intCast(hdr.max_datoms);
-        if (off % 8 != 0 or off + n * @sizeOf(i64) > len) return null;
+        if (off % 8 != 0 or off > len or n * @sizeOf(i64) > len - off) return null;
         return @as([*]i64, @ptrCast(@alignCast(base + off)))[0..n];
     }
 
@@ -604,9 +605,13 @@ pub const StoreWriter = struct {
     /// Sized from the file, not the config: a restart with another
     /// hot_max_batches must hash the same slots recovery does.
     fn hotDictLog(hdr: *const fmt.SegmentHeader, base: [*]align(fmt.PAGE_SIZE) u8, len: usize) ?[]u32 {
-        if (hdr.flags & fmt.SEG_FLAG_PRODUCER_NS == 0) return null;
-        const off: usize = @as(usize, @intCast(hdr.src_off)) + fmt.alignPage(@as(usize, @intCast(hdr.max_datoms)) * @sizeOf(i64));
-        if (off > len) return null;
+        const src_off = fmt.segmentSrcOff(hdr);
+        if (src_off < fmt.PAGE_SIZE) return null;
+        const src_bytes = fmt.alignPage(@as(usize, @intCast(hdr.max_datoms)) * @sizeOf(i64));
+        const off_u64 = src_off +| src_bytes;
+        if (off_u64 > len) return null;
+        const off: usize = @intCast(off_u64);
+        if (off % @alignOf(u32) != 0) return null;
         return @as([*]u32, @ptrCast(@alignCast(base + off)))[0 .. (len - off) / @sizeOf(u32)];
     }
 
@@ -614,7 +619,8 @@ pub const StoreWriter = struct {
     /// says: its BatchCheck array (and dict log) were sized when it was made.
     fn hotBatchCap(hdr: *const fmt.SegmentHeader, base: [*]align(fmt.PAGE_SIZE) u8, len: usize) usize {
         const checks: usize = @intCast(hdr.eavt_off);
-        const end: usize = if (hdr.flags & fmt.SEG_FLAG_PRODUCER_NS != 0) @intCast(hdr.src_off) else len;
+        const src_off = fmt.segmentSrcOff(hdr);
+        const end: usize = if (src_off >= fmt.PAGE_SIZE) @intCast(src_off) else len;
         if (end < checks) return 0;
         const cap = (end - checks) / @sizeOf(fmt.BatchCheck);
         return if (hotDictLog(hdr, base, len)) |dl| @min(cap, dl.len) else cap;
@@ -919,7 +925,7 @@ pub const StoreWriter = struct {
                 .producer = it.producer,
                 .flags = it.flags | (if (durable_sync) fmt.FLAG_DURABLE_SYNC else 0),
             };
-            fmt.bloomAdd(&hdr.bloom, it.entity);
+            fmt.bloomAdd(fmt.segmentBloomMut(hdr), it.entity);
             datom_cursor += 1;
         }
 
@@ -1185,7 +1191,7 @@ pub const StoreWriter = struct {
         hdr.avet_fence_count = @intCast(avet_fence_count);
         hdr.zone_count = zone_count;
         hdr.src_off = src_off;
-        hdr.flags = fmt.SEG_FLAG_PRODUCER_NS | clock_flag | (if (self.cfg.sort_tlog_at_seal) fmt.SEG_FLAG_TLOG_TIME_SORTED else 0);
+        hdr.flags = fmt.SEG_FLAG_PRODUCER_NS_V2 | clock_flag | (if (self.cfg.sort_tlog_at_seal) fmt.SEG_FLAG_TLOG_TIME_SORTED else 0);
         hdr.file_crc32 = file_crc.final();
         hdr.bloom = bloom;
         hdr.zones = zones;
@@ -1298,7 +1304,7 @@ pub const StoreWriter = struct {
             const s_src = sealedSrc(@ptrCast(base), base, m.len);
 
             const shdr: *const fmt.SegmentHeader = @ptrCast(base);
-            if (!fmt.bloomMayContain(&shdr.bloom, entity)) {
+            if (!fmt.bloomMayContain(fmt.segmentBloom(shdr), entity)) {
                 new_segs[new_seg_count] = seg_entry;
                 new_seg_count += 1;
                 continue;
@@ -1652,10 +1658,11 @@ const TimedDatom = struct {
 
 /// The producer-time column of a sealed segment that has one.
 pub fn sealedSrc(hdr: *const fmt.SegmentHeader, base: [*]align(fmt.PAGE_SIZE) const u8, len: usize) ?[]const i64 {
-    if (hdr.flags & fmt.SEG_FLAG_PRODUCER_NS == 0) return null;
-    const off: usize = @intCast(hdr.src_off);
+    const src_off = fmt.segmentSrcOff(hdr);
+    if (src_off < fmt.PAGE_SIZE) return null;
+    const off: usize = @intCast(src_off);
     const n: usize = @intCast(hdr.datom_count);
-    if (off % 8 != 0 or off + n * @sizeOf(i64) > len) return null;
+    if (off % 8 != 0 or off > len or n * @sizeOf(i64) > len - off) return null;
     return @as([*]const i64, @ptrCast(@alignCast(base + off)))[0..n];
 }
 

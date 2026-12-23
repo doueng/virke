@@ -198,19 +198,51 @@ pub const SegmentHeader = extern struct {
     flags: u32,
     bloom: [BLOOM_BYTES]u8,
     zones: [MAX_ZONES]ZoneEntry,
-    /// Offset of the producer-time column (SEG_FLAG_PRODUCER_NS): one i64 per
+    /// Offset of the producer-time column (SEG_FLAG_PRODUCER_NS_V2): one i64 per
     /// T-log datom, in T-log order. Zero in segments written before it.
     src_off: u64,
     _page_pad: [PAGE_SIZE - 192 - BLOOM_BYTES - MAX_ZONES * @sizeOf(ZoneEntry)]u8,
 };
 comptime {
     std.debug.assert(@sizeOf(SegmentHeader) == PAGE_SIZE);
-    // FORMAT_VERSION 1 stores already on disk have these offsets. A field put
+    // Pin every FORMAT_VERSION 1 SegmentHeader field offset. A field put
     // before the bloom filter moves it, and every entity lookup in an older
-    // segment then finds nothing, without an error. New fields go after zones,
-    // where older segments hold zeros.
+    // segment then finds nothing, without an error. New fields go after
+    // src_off in _page_pad, where older segments hold zeros.
+    std.debug.assert(@offsetOf(SegmentHeader, "magic") == 0);
+    std.debug.assert(@offsetOf(SegmentHeader, "version") == 8);
+    std.debug.assert(@offsetOf(SegmentHeader, "state") == 12);
+    std.debug.assert(@offsetOf(SegmentHeader, "seg_id") == 16);
+    std.debug.assert(@offsetOf(SegmentHeader, "commit_seq") == 24);
+    std.debug.assert(@offsetOf(SegmentHeader, "datom_count") == 32);
+    std.debug.assert(@offsetOf(SegmentHeader, "arena_used") == 40);
+    std.debug.assert(@offsetOf(SegmentHeader, "dict_count") == 48);
+    std.debug.assert(@offsetOf(SegmentHeader, "batch_count") == 52);
+    std.debug.assert(@offsetOf(SegmentHeader, "min_tx_ns") == 56);
+    std.debug.assert(@offsetOf(SegmentHeader, "max_tx_ns") == 64);
+    std.debug.assert(@offsetOf(SegmentHeader, "min_tx_seq") == 72);
+    std.debug.assert(@offsetOf(SegmentHeader, "max_tx_seq") == 80);
+    std.debug.assert(@offsetOf(SegmentHeader, "tlog_off") == 88);
+    std.debug.assert(@offsetOf(SegmentHeader, "arena_off") == 96);
+    std.debug.assert(@offsetOf(SegmentHeader, "dict_off") == 104);
+    std.debug.assert(@offsetOf(SegmentHeader, "eavt_off") == 112);
+    std.debug.assert(@offsetOf(SegmentHeader, "avet_off") == 120);
+    std.debug.assert(@offsetOf(SegmentHeader, "fence_off") == 128);
+    std.debug.assert(@offsetOf(SegmentHeader, "eavt_count") == 136);
+    std.debug.assert(@offsetOf(SegmentHeader, "avet_count") == 140);
+    std.debug.assert(@offsetOf(SegmentHeader, "eavt_fence_count") == 144);
+    std.debug.assert(@offsetOf(SegmentHeader, "avet_fence_count") == 148);
+    std.debug.assert(@offsetOf(SegmentHeader, "zone_count") == 152);
+    std.debug.assert(@offsetOf(SegmentHeader, "max_datoms") == 156);
+    std.debug.assert(@offsetOf(SegmentHeader, "max_arena") == 160);
+    std.debug.assert(@offsetOf(SegmentHeader, "max_dict") == 168);
+    std.debug.assert(@offsetOf(SegmentHeader, "header_crc32") == 172);
+    std.debug.assert(@offsetOf(SegmentHeader, "file_crc32") == 176);
+    std.debug.assert(@offsetOf(SegmentHeader, "flags") == 180);
     std.debug.assert(@offsetOf(SegmentHeader, "bloom") == 184);
     std.debug.assert(@offsetOf(SegmentHeader, "zones") == 184 + BLOOM_BYTES);
+    std.debug.assert(@offsetOf(SegmentHeader, "src_off") == 184 + BLOOM_BYTES + MAX_ZONES * @sizeOf(ZoneEntry));
+    std.debug.assert(@offsetOf(SegmentHeader, "_page_pad") == 192 + BLOOM_BYTES + MAX_ZONES * @sizeOf(ZoneEntry));
 }
 
 /// The T-log is ordered by (tx_ns, tx_seq), so a time range is a binary
@@ -218,12 +250,76 @@ comptime {
 /// arrival order is not time order; segments without the flag (hot ones,
 /// and ones sealed before it) must be scanned whole.
 pub const SEG_FLAG_TLOG_TIME_SORTED: u32 = 1 << 0;
-/// The segment carries the producer-time column at src_off: what each
-/// producer stamped, 0 where it stamped nothing. tx_ns is then the store's.
+/// Legacy producer-time flag from T709 (when src_off lived at offset 184,
+/// shifting bloom to 192 and zones to 2240) and briefly after T789.
+/// Writers now emit SEG_FLAG_PRODUCER_NS_V2; readers decode both safely.
 pub const SEG_FLAG_PRODUCER_NS: u32 = 1 << 1;
 /// Every tx_ns in the segment was stamped by the store's clock, never by a
 /// producer, so the store can resume its monotone stamps from max_tx_ns.
 pub const SEG_FLAG_SERVER_TX_NS: u32 = 1 << 2;
+/// The segment carries the producer-time column at post-zones src_off
+/// (offset 8376), preserving the v1 bloom (184) and zones (2232) layout.
+pub const SEG_FLAG_PRODUCER_NS_V2: u32 = 1 << 3;
+
+/// True for segments written during the T709 window (before T789 moved src_off
+/// after zones): legacy SEG_FLAG_PRODUCER_NS is set without V2, and post-zones
+/// src_off is not a valid page-aligned offset >= PAGE_SIZE.
+pub fn isLegacyShiftedHeader(hdr: *const SegmentHeader) bool {
+    if ((hdr.flags & SEG_FLAG_PRODUCER_NS_V2) != 0) return false;
+    if ((hdr.flags & SEG_FLAG_PRODUCER_NS) == 0) return false;
+    return hdr.src_off < PAGE_SIZE or (hdr.src_off % PAGE_SIZE) != 0;
+}
+
+/// Returns the producer-time column byte offset (>= PAGE_SIZE) when present
+/// and valid, or 0 otherwise. Never returns an offset inside Page 0.
+pub fn segmentSrcOff(hdr: *const SegmentHeader) u64 {
+    if ((hdr.flags & SEG_FLAG_PRODUCER_NS_V2) != 0) {
+        return if (hdr.src_off >= PAGE_SIZE) hdr.src_off else 0;
+    }
+    if ((hdr.flags & SEG_FLAG_PRODUCER_NS) != 0) {
+        if (hdr.src_off >= PAGE_SIZE and (hdr.src_off % PAGE_SIZE) == 0) {
+            return hdr.src_off;
+        }
+        // Legacy T709 shifted layout: src_off lived at offset 184.
+        const raw: [*]const u8 = @ptrCast(hdr);
+        const legacy_off = std.mem.readInt(u64, raw[184..192], .little);
+        if (legacy_off >= PAGE_SIZE and (legacy_off % PAGE_SIZE) == 0) {
+            return legacy_off;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+/// Returns the Bloom filter slice for `hdr`, accounting for legacy T709
+/// headers where bloom sat at offset 192 instead of 184.
+pub fn segmentBloom(hdr: *const SegmentHeader) *const [BLOOM_BYTES]u8 {
+    if (isLegacyShiftedHeader(hdr)) {
+        const raw: [*]const u8 = @ptrCast(hdr);
+        return @ptrCast(raw + 192);
+    }
+    return &hdr.bloom;
+}
+
+pub fn segmentBloomMut(hdr: *SegmentHeader) *[BLOOM_BYTES]u8 {
+    if (isLegacyShiftedHeader(hdr)) {
+        const raw: [*]u8 = @ptrCast(hdr);
+        return @ptrCast(raw + 192);
+    }
+    return &hdr.bloom;
+}
+
+/// Returns the active zone map entries for `hdr`, accounting for legacy T709
+/// headers where zones sat at offset 2240 instead of 2232.
+pub fn segmentZones(hdr: *const SegmentHeader) []const ZoneEntry {
+    const count = @min(@as(usize, hdr.zone_count), MAX_ZONES);
+    if (isLegacyShiftedHeader(hdr)) {
+        const raw: [*]const u8 = @ptrCast(hdr);
+        const ptr: [*]const ZoneEntry = @ptrCast(@alignCast(raw + 192 + BLOOM_BYTES));
+        return ptr[0..count];
+    }
+    return hdr.zones[0..count];
+}
 
 pub const MAX_MANIFEST_SEGS: usize = 384;
 
@@ -255,6 +351,18 @@ pub const ManifestSlot = extern struct {
 };
 comptime {
     std.debug.assert(@sizeOf(ManifestSlot) == PAGE_SIZE);
+    std.debug.assert(@offsetOf(ManifestSlot, "magic") == 0);
+    std.debug.assert(@offsetOf(ManifestSlot, "version") == 8);
+    std.debug.assert(@offsetOf(ManifestSlot, "seg_count") == 12);
+    std.debug.assert(@offsetOf(ManifestSlot, "gen") == 16);
+    std.debug.assert(@offsetOf(ManifestSlot, "next_seg_id") == 24);
+    std.debug.assert(@offsetOf(ManifestSlot, "next_tx_seq") == 32);
+    std.debug.assert(@offsetOf(ManifestSlot, "hot_seg_id") == 40);
+    std.debug.assert(@offsetOf(ManifestSlot, "hot_min_tx_seq") == 48);
+    std.debug.assert(@offsetOf(ManifestSlot, "_reserved") == 56);
+    std.debug.assert(@offsetOf(ManifestSlot, "segments") == 64);
+    std.debug.assert(@offsetOf(ManifestSlot, "_pad") == 64 + MAX_MANIFEST_SEGS * @sizeOf(ManifestSegEntry));
+    std.debug.assert(@offsetOf(ManifestSlot, "crc32") == PAGE_SIZE - 4);
 }
 
 pub const Watermark = struct {

@@ -1236,3 +1236,185 @@ test "clientStatus reads old short and new full status replies" {
         if (n == @sizeOf(wire.WireStatusReply)) try std.testing.expectEqual(full, rep);
     }
 }
+
+test "SegmentHeader ABI binary compatibility: legacy v1, T709 shifted, zero src_off guard, and V2" {
+    const gpa = std.testing.allocator;
+    var dbuf: [256]u8 = undefined;
+    const dir = try makeTempDir(&dbuf, "hdr-abi");
+    defer cleanupDir(dir);
+
+    const cfg = store.StoreConfig{
+        .hot_max_datoms = 64,
+        .hot_max_arena = 16 * 1024,
+        .hot_max_dict = 32,
+        .hot_max_batches = 32,
+        .fsync_enabled = false,
+    };
+
+    const ent = fmt.entityId("abi", "compat-entity");
+    const prod_ns: i64 = 123_456_789_012;
+    {
+        var w = try store.StoreWriter.open(gpa, dir, cfg);
+        defer w.close();
+        _ = try w.appendBatch(&.{
+            .{
+                .tx_ns = prod_ns,
+                .entity = ent,
+                .attr_ns = "abi",
+                .attr_name = "metric",
+                .val_kind = .snabb_imm,
+                .val_raw = fmt.snabbMakeFix(777),
+                .flags = fmt.FLAG_REDACTION_EXEMPT,
+            },
+        }, true);
+        // Verify V2 flag on hot segment.
+        const hhdr = w.hot_hdr.?;
+        try std.testing.expect((hhdr.flags & fmt.SEG_FLAG_PRODUCER_NS_V2) != 0);
+        try std.testing.expect((hhdr.flags & fmt.SEG_FLAG_PRODUCER_NS) == 0);
+        try std.testing.expect(hhdr.src_off >= fmt.PAGE_SIZE);
+        try w.sealCurrentHot();
+    }
+
+    var spbuf: [512]u8 = undefined;
+    const seg_path = try store.formatSegPath(&spbuf, dir, 1, "sealed");
+
+    // 1. V2 sealed segment: exact binary layout and producer_ns decode.
+    var orig_hdr: fmt.SegmentHeader = undefined;
+    {
+        var rd = try reader.StoreReader.open(gpa, dir);
+        defer rd.close();
+        rd.verify_crc_on_open = true;
+        try std.testing.expectEqual(@as(usize, 1), rd.sealed.items.len);
+        const s = &rd.sealed.items[0];
+        orig_hdr = s.hdr.*;
+        try std.testing.expect((s.hdr.flags & fmt.SEG_FLAG_PRODUCER_NS_V2) != 0);
+        try std.testing.expect((s.hdr.flags & fmt.SEG_FLAG_PRODUCER_NS) == 0);
+        try std.testing.expect(s.hdr.src_off >= fmt.PAGE_SIZE);
+        try std.testing.expect(!fmt.isLegacyShiftedHeader(s.hdr));
+        try std.testing.expectEqual(prod_ns, s.producerNs(0));
+        try std.testing.expectEqual(@as(i64, 777), rd.latestAttrAsOf(ent, "abi", "metric", std.math.maxInt(i64)).?.intVal().?);
+    }
+
+    const writeHeader = struct {
+        fn run(path: []const u8, raw_hdr: *[fmt.PAGE_SIZE]u8) !void {
+            // Recompute header_crc32 at offset 172.
+            @memset(raw_hdr[172..176], 0);
+            const crc = fmt.crc32c(raw_hdr);
+            std.mem.writeInt(u32, raw_hdr[172..176], crc, .little);
+            const fd = try sys.open(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+            defer sys.close(fd);
+            var done: usize = 0;
+            while (done < raw_hdr.len) {
+                const rc = linux.pwrite(fd, raw_hdr[done..].ptr, raw_hdr.len - done, @intCast(done));
+                try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+                done += rc;
+            }
+        }
+    }.run;
+
+    // 2. Legacy pre-T709 v1 header bytes (no producer_ns flag, src_off == 0, bloom@184, zones@2232).
+    {
+        var raw: [fmt.PAGE_SIZE]u8 align(fmt.PAGE_SIZE) = std.mem.asBytes(&orig_hdr).*;
+        const h: *fmt.SegmentHeader = @ptrCast(&raw);
+        h.flags = fmt.SEG_FLAG_TLOG_TIME_SORTED;
+        h.src_off = 0;
+        try writeHeader(seg_path, &raw);
+
+        var rd = try reader.StoreReader.open(gpa, dir);
+        defer rd.close();
+        rd.verify_crc_on_open = true;
+        const s = &rd.sealed.items[0];
+        try std.testing.expectEqual(orig_hdr.seg_id, s.hdr.seg_id);
+        try std.testing.expectEqual(orig_hdr.datom_count, s.hdr.datom_count);
+        try std.testing.expectEqual(@as(u64, 0), s.hdr.src_off);
+        try std.testing.expectEqual(@as(i64, 0), s.producerNs(0));
+        try std.testing.expect(store.sealedSrc(s.hdr, s.base, s.len) == null);
+        try std.testing.expectEqual(@as(i64, 777), rd.latestAttrAsOf(ent, "abi", "metric", std.math.maxInt(i64)).?.intVal().?);
+        try std.testing.expect(s.zoneForAttr(0) != null);
+    }
+
+    // 3. T709-window shifted header bytes (legacy 1<<1 flag, src_off@184, bloom@192, zones@2240, offset 8376 == 0).
+    {
+        var raw: [fmt.PAGE_SIZE]u8 align(fmt.PAGE_SIZE) = std.mem.asBytes(&orig_hdr).*;
+        // Set legacy flag without V2.
+        const legacy_flags: u32 = (orig_hdr.flags & ~fmt.SEG_FLAG_PRODUCER_NS_V2) | fmt.SEG_FLAG_PRODUCER_NS;
+        std.mem.writeInt(u32, raw[180..184], legacy_flags, .little);
+        // Place src_off at 184, bloom at 192, zones at 2240 (T709 layout).
+        @memset(raw[184..], 0);
+        std.mem.writeInt(u64, raw[184..192], orig_hdr.src_off, .little);
+        @memcpy(raw[192 .. 192 + fmt.BLOOM_BYTES], &orig_hdr.bloom);
+        const zones_bytes = std.mem.asBytes(&orig_hdr.zones);
+        @memcpy(raw[192 + fmt.BLOOM_BYTES .. 192 + fmt.BLOOM_BYTES + zones_bytes.len], zones_bytes);
+        try writeHeader(seg_path, &raw);
+
+        var rd = try reader.StoreReader.open(gpa, dir);
+        defer rd.close();
+        rd.verify_crc_on_open = true;
+        const s = &rd.sealed.items[0];
+        try std.testing.expect(fmt.isLegacyShiftedHeader(s.hdr));
+        // Must read real producer_ns (never page 0 "FBBFACT1") and find entity + zone!
+        try std.testing.expectEqual(prod_ns, s.producerNs(0));
+        try std.testing.expectEqual(prod_ns, store.sealedSrc(s.hdr, s.base, s.len).?[0]);
+        try std.testing.expectEqual(@as(i64, 777), rd.latestAttrAsOf(ent, "abi", "metric", std.math.maxInt(i64)).?.intVal().?);
+        const z = s.zoneForAttr(0).?;
+        try std.testing.expectEqual(fmt.valKeySigned(777), z.min_val_key);
+        try std.testing.expectEqual(fmt.valKeySigned(777), z.max_val_key);
+    }
+
+    // 4. Corrupt zero src_off with V2 flag must NEVER read page 0 ("FBBFACT1") as a timestamp.
+    {
+        var raw: [fmt.PAGE_SIZE]u8 align(fmt.PAGE_SIZE) = std.mem.asBytes(&orig_hdr).*;
+        const h: *fmt.SegmentHeader = @ptrCast(&raw);
+        h.flags = fmt.SEG_FLAG_PRODUCER_NS_V2 | fmt.SEG_FLAG_TLOG_TIME_SORTED;
+        h.src_off = 0;
+        try writeHeader(seg_path, &raw);
+
+        var rd = try reader.StoreReader.open(gpa, dir);
+        defer rd.close();
+        rd.verify_crc_on_open = true;
+        const s = &rd.sealed.items[0];
+        const magic_i64: i64 = @bitCast(std.mem.readInt(u64, &fmt.SEG_MAGIC, .little));
+        try std.testing.expect(s.producerNs(0) != magic_i64);
+        try std.testing.expectEqual(@as(i64, 0), s.producerNs(0));
+        try std.testing.expect(store.sealedSrc(s.hdr, s.base, s.len) == null);
+    }
+
+    // 5. Hot segment with src_off == 0 (e.g. legacy pre-src_off layout with V2 flag corrupted on):
+    //    recovery must NOT drop batches (hotBatchCap must not return 0) and must NOT clobber page 0.
+    {
+        var hdir_buf: [256]u8 = undefined;
+        const hdir = try makeTempDir(&hdir_buf, "hot-zero-src");
+        defer cleanupDir(hdir);
+        {
+            var w = try store.StoreWriter.open(gpa, hdir, cfg);
+            defer w.close();
+            // Strip src_off from the fresh hot segment BEFORE appending so the batch CRC
+            // matches a segment without a producer_ns column while V2 flag is still set.
+            w.hot_hdr.?.src_off = 0;
+            _ = try w.appendBatch(&.{
+                .{
+                    .tx_ns = prod_ns,
+                    .entity = ent,
+                    .attr_ns = "abi",
+                    .attr_name = "metric",
+                    .val_kind = .snabb_imm,
+                    .val_raw = fmt.snabbMakeFix(888),
+                    .flags = fmt.FLAG_REDACTION_EXEMPT,
+                },
+            }, true);
+            // Page 0 magic must remain untouched!
+            try std.testing.expectEqualSlices(u8, &fmt.SEG_MAGIC, &w.hot_hdr.?.magic);
+        }
+        // Reopen: recovery must preserve the batch instead of dropping 100% of batches.
+        var w2 = try store.StoreWriter.open(gpa, hdir, cfg);
+        defer w2.close();
+        try std.testing.expectEqual(@as(u64, 1), w2.hot_hdr.?.datom_count);
+        try std.testing.expectEqual(@as(u64, 0), w2.recovered_dropped_batches);
+        try std.testing.expectEqualSlices(u8, &fmt.SEG_MAGIC, &w2.hot_hdr.?.magic);
+
+        var rd = try reader.StoreReader.open(gpa, hdir);
+        defer rd.close();
+        try std.testing.expectEqual(@as(i64, 0), rd.hot.?.producerNs(0));
+        try std.testing.expectEqual(@as(i64, 888), rd.latestAttrAsOf(ent, "abi", "metric", std.math.maxInt(i64)).?.intVal().?);
+    }
+}

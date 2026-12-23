@@ -147,11 +147,12 @@ pub const MappedSegment = struct {
     /// nothing, or when the segment predates the column); tx_ns is the
     /// store's own clock when the segment has SEG_FLAG_SERVER_TX_NS.
     pub fn producerNs(self: *const MappedSegment, i: usize) i64 {
-        if (self.hdr.flags & fmt.SEG_FLAG_PRODUCER_NS == 0) return 0;
-        const off: usize = @intCast(self.hdr.src_off);
+        const src_off = fmt.segmentSrcOff(self.hdr);
+        if (src_off < fmt.PAGE_SIZE) return 0;
+        const off: usize = @intCast(src_off);
         const n: usize = @intCast(self.hdr.max_datoms);
         const cap = if (self.is_hot) n else @as(usize, @intCast(self.hdr.datom_count));
-        if (i >= cap or off + (i + 1) * @sizeOf(i64) > self.len) return 0;
+        if (off % 8 != 0 or i >= cap or off > self.len or (i + 1) * @sizeOf(i64) > self.len - off) return 0;
         return @as([*]const i64, @ptrCast(@alignCast(self.base + off)))[i];
     }
 
@@ -264,7 +265,7 @@ pub const MappedSegment = struct {
 
     pub fn zoneForAttr(self: *const MappedSegment, attr_id: u32) ?fmt.ZoneEntry {
         if (self.is_hot) return null;
-        for (self.hdr.zones[0..self.hdr.zone_count]) |z| {
+        for (fmt.segmentZones(self.hdr)) |z| {
             if (z.attr_id == attr_id) return z;
         }
         return null;
@@ -464,7 +465,7 @@ pub const StoreReader = struct {
         // Check hot segment first (reverse scan).
         if (self.hot) |*h| {
             const wm = h.watermark();
-            if (wm.datom_count > 0 and fmt.bloomMayContain(&h.hdr.bloom, entity)) {
+            if (wm.datom_count > 0 and fmt.bloomMayContain(fmt.segmentBloom(h.hdr), entity)) {
                 const tlog = h.tlogSlice(wm.datom_count);
                 var i = tlog.len;
                 while (i > 0) {
@@ -480,7 +481,7 @@ pub const StoreReader = struct {
             si -= 1;
             const s = &self.sealed.items[si];
             if (s.hdr.min_tx_ns > as_of_ns) continue;
-            if (!fmt.bloomMayContain(&s.hdr.bloom, entity)) continue;
+            if (!fmt.bloomMayContain(fmt.segmentBloom(s.hdr), entity)) continue;
             const eavt = s.eavtSlice();
             const tlog = s.tlogSlice(s.hdr.datom_count);
             var idx = s.eavtLowerBound(entity, null);
@@ -509,7 +510,7 @@ pub const StoreReader = struct {
         // 1. Sealed segments (in chronological order).
         for (self.sealed.items) |*s| {
             if (s.hdr.min_tx_ns > limit_ns) continue;
-            if (!fmt.bloomMayContain(&s.hdr.bloom, entity)) continue;
+            if (!fmt.bloomMayContain(fmt.segmentBloom(s.hdr), entity)) continue;
 
             const wanted_attr: ?u32 = if (attr_ns != null and attr_name != null)
                 s.findAttrId(attr_ns.?, attr_name.?) orelse continue
@@ -533,7 +534,7 @@ pub const StoreReader = struct {
         if (self.hot) |*h| {
             const wm = h.watermark();
             if (wm.datom_count == 0) return;
-            if (!fmt.bloomMayContain(&h.hdr.bloom, entity)) return;
+            if (!fmt.bloomMayContain(fmt.segmentBloom(h.hdr), entity)) return;
             const wanted_attr: ?u32 = if (attr_ns != null and attr_name != null)
                 h.findAttrId(attr_ns.?, attr_name.?) orelse return
             else
@@ -566,7 +567,7 @@ pub const StoreReader = struct {
         // Search hot segment backwards first for fast recent hits.
         if (self.hot) |*h| {
             const wm = h.watermark();
-            if (wm.datom_count > 0 and fmt.bloomMayContain(&h.hdr.bloom, entity)) {
+            if (wm.datom_count > 0 and fmt.bloomMayContain(fmt.segmentBloom(h.hdr), entity)) {
                 if (h.findAttrId(attr_ns, attr_name)) |aid| {
                     const tlog = h.tlogSlice(wm.datom_count);
                     var i = tlog.len;
@@ -588,7 +589,7 @@ pub const StoreReader = struct {
             si -= 1;
             const s = &self.sealed.items[si];
             if (s.hdr.min_tx_ns > as_of_ns) continue;
-            if (!fmt.bloomMayContain(&s.hdr.bloom, entity)) continue;
+            if (!fmt.bloomMayContain(fmt.segmentBloom(s.hdr), entity)) continue;
             const aid = s.findAttrId(attr_ns, attr_name) orelse continue;
 
             const eavt = s.eavtSlice();
