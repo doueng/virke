@@ -1418,3 +1418,96 @@ test "SegmentHeader ABI binary compatibility: legacy v1, T709 shifted, zero src_
         try std.testing.expectEqual(@as(i64, 888), rd.latestAttrAsOf(ent, "abi", "metric", std.math.maxInt(i64)).?.intVal().?);
     }
 }
+
+test "ManifestSlot.last_server_tx_ns persists across restarts and falls back cleanly on legacy manifests" {
+    const gpa = std.testing.allocator;
+    var dbuf: [256]u8 = undefined;
+    const dir = try makeTempDir(&dbuf, "srv-clk");
+    defer cleanupDir(dir);
+
+    const cfg = store.StoreConfig{
+        .hot_max_datoms = 64,
+        .hot_max_arena = 16 * 1024,
+        .hot_max_dict = 32,
+        .hot_max_batches = 32,
+        .fsync_enabled = false,
+    };
+
+    var sealed_tx: i64 = 0;
+    {
+        var w = try store.StoreWriter.open(gpa, dir, cfg);
+        defer w.close();
+        _ = try w.appendBatch(&.{.{
+            .tx_ns = 0,
+            .entity = fmt.entityId("clk", "1"),
+            .attr_ns = "clk",
+            .attr_name = "v",
+            .val_kind = .snabb_imm,
+            .val_raw = fmt.snabbMakeFix(1),
+            .flags = fmt.FLAG_REDACTION_EXEMPT,
+        }}, true);
+        try w.sealCurrentHot();
+        sealed_tx = w.manifest.last_server_tx_ns;
+        try std.testing.expect(sealed_tx > 0);
+        try std.testing.expectEqual(sealed_tx, w.last_tx_ns);
+    }
+
+    // Reopen: resumes last_tx_ns directly from ManifestSlot.last_server_tx_ns.
+    {
+        var w = try store.StoreWriter.open(gpa, dir, cfg);
+        defer w.close();
+        try std.testing.expectEqual(sealed_tx, w.last_tx_ns);
+        try std.testing.expectEqual(sealed_tx, w.manifest.last_server_tx_ns);
+    }
+
+    // Simulate pre-existing manifest with last_server_tx_ns == 0: must fall back cleanly.
+    {
+        var mpath_buf: [512]u8 = undefined;
+        const mpath = try store.formatManifestPath(&mpath_buf, dir);
+        var loaded = (try store.loadManifestSlot(dir)).?;
+        loaded.slot.last_server_tx_ns = 0;
+        loaded.slot.crc32 = fmt.manifestSlotCrc(&loaded.slot);
+        const fd = try sys.open(mpath, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+        defer sys.close(fd);
+        const off: i64 = @intCast(@as(usize, loaded.active_idx) * fmt.PAGE_SIZE);
+        const bytes = std.mem.asBytes(&loaded.slot);
+        try std.testing.expectEqual(bytes.len, linux.pwrite(fd, bytes.ptr, bytes.len, off));
+
+        var w = try store.StoreWriter.open(gpa, dir, cfg);
+        defer w.close();
+        try std.testing.expectEqual(sealed_tx, w.last_tx_ns);
+        try std.testing.expectEqual(sealed_tx, w.manifest.last_server_tx_ns);
+    }
+
+    // Truncated & bad-magic hot files must be replaced cleanly without double-close.
+    {
+        var hbuf: [512]u8 = undefined;
+        const loaded = (try store.loadManifestSlot(dir)).?;
+        const hpath = try store.formatSegPath(&hbuf, dir, loaded.slot.hot_seg_id, "hot");
+        // Case 1: truncated (< PAGE_SIZE)
+        {
+            const fd = try sys.open(hpath, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
+            defer sys.close(fd);
+            try sys.ftruncate(fd, 64);
+        }
+        {
+            var w = try store.StoreWriter.open(gpa, dir, cfg);
+            defer w.close();
+            try std.testing.expect(w.hot_hdr != null);
+            try std.testing.expectEqualSlices(u8, &fmt.SEG_MAGIC, &w.hot_hdr.?.magic);
+        }
+        // Case 2: full size, corrupt magic
+        {
+            const fd = try sys.open(hpath, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+            defer sys.close(fd);
+            const bad = "BADMAGIC".*;
+            try std.testing.expectEqual(bad.len, linux.pwrite(fd, &bad, bad.len, 0));
+        }
+        {
+            var w = try store.StoreWriter.open(gpa, dir, cfg);
+            defer w.close();
+            try std.testing.expect(w.hot_hdr != null);
+            try std.testing.expectEqualSlices(u8, &fmt.SEG_MAGIC, &w.hot_hdr.?.magic);
+        }
+    }
+}

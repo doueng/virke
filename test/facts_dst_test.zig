@@ -134,8 +134,6 @@ const Sim = struct {
     /// leave its record and tombstones or not.
     forgetting: ?u64 = null,
     forget_map_failed: bool = false,
-    /// A failed forget may leave replacement segments until the next open.
-    strays: bool = false,
 
     fn wall(s: *Sim) i64 {
         return @intCast(s.clock.nanoTimestamp());
@@ -358,7 +356,6 @@ const Sim = struct {
             if (s.forget_map_failed) s.stats.forgets_after_map_error += 1;
             s.forget_map_failed = false;
         } else |e| {
-            s.strays = true;
             switch (e) {
                 error.NoSpaceLeft => s.stats.enospc_errors += 1,
                 error.MmapFailed => {},
@@ -424,10 +421,8 @@ const Sim = struct {
                 else => return e,
             }
         }
-        s.strays = false;
         if (s.w.?.hot_hdr == null) s.stats.opens_without_hot += 1;
         try s.verify(true);
-        try s.checkNoOrphans();
         // Die again soon, while appends still go to the hot segment made
         // under the old limit, so recovery reads what the new one wrote.
         if (limit_changed) s.fsim.crash_in = s.rng.range(30, 400);
@@ -523,6 +518,7 @@ const Sim = struct {
         try std.testing.expectEqual(s.model.last_tx_ns, w.last_tx_ns);
 
         try s.checkTimeScans(&rd);
+        try s.checkNoOrphans();
     }
 
     fn checkNoOrphans(s: *Sim) !void {
@@ -691,7 +687,6 @@ fn runDst(gpa: std.mem.Allocator, seed: u64, hours: u64) !Stats {
     fsim.crash_after_rename_to = null;
     try s.seal();
     try s.verify(false);
-    if (!s.strays) try s.checkNoOrphans();
     try s.restart(true);
     // Entries spanning more than three weeks are month roll-ups.
     for (s.writer().manifest.segments[0..s.writer().manifest.seg_count]) |sg| {

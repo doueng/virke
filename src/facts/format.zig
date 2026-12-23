@@ -344,7 +344,9 @@ pub const ManifestSlot = extern struct {
     next_tx_seq: u64,
     hot_seg_id: u64,
     hot_min_tx_seq: u64,
-    _reserved: [8]u8,
+    /// Highest server-clock tx_ns sealed into this manifest (0 in manifests
+    /// written before this field existed).
+    last_server_tx_ns: i64,
     segments: [MAX_MANIFEST_SEGS]ManifestSegEntry,
     _pad: [PAGE_SIZE - 64 - MAX_MANIFEST_SEGS * @sizeOf(ManifestSegEntry) - 4]u8,
     crc32: u32,
@@ -359,7 +361,7 @@ comptime {
     std.debug.assert(@offsetOf(ManifestSlot, "next_tx_seq") == 32);
     std.debug.assert(@offsetOf(ManifestSlot, "hot_seg_id") == 40);
     std.debug.assert(@offsetOf(ManifestSlot, "hot_min_tx_seq") == 48);
-    std.debug.assert(@offsetOf(ManifestSlot, "_reserved") == 56);
+    std.debug.assert(@offsetOf(ManifestSlot, "last_server_tx_ns") == 56);
     std.debug.assert(@offsetOf(ManifestSlot, "segments") == 64);
     std.debug.assert(@offsetOf(ManifestSlot, "_pad") == 64 + MAX_MANIFEST_SEGS * @sizeOf(ManifestSegEntry));
     std.debug.assert(@offsetOf(ManifestSlot, "crc32") == PAGE_SIZE - 4);

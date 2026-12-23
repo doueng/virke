@@ -169,6 +169,9 @@ pub const StoreWriter = struct {
     /// The hot segment a seal superseded but could not unlink before its
     /// manifest was durable.
     superseded_hot: ?u64 = null,
+    /// Sealed segments replaced by a merge/forget whose manifest write landed
+    /// in the page cache while its fsync failed; unlinked once durable.
+    superseded_sealed: std.ArrayListUnmanaged(u64) = .empty,
 
     // In-memory attr lookup for the current hot segment: "ns\x00name" -> attr_id
     attr_map: std.StringHashMapUnmanaged(u32) = .{},
@@ -209,6 +212,7 @@ pub const StoreWriter = struct {
                 self.clearAttrMap();
                 self.attr_map.deinit(gpa);
                 self.attr_keys.deinit(gpa);
+                self.superseded_sealed.deinit(gpa);
             }
             // The last process may have died between writing this slot and
             // syncing it; orphans go and appends start only once it is durable.
@@ -219,7 +223,27 @@ pub const StoreWriter = struct {
                 error.NoSpaceLeft => {},
                 else => return e,
             };
-            try self.resumeServerClock();
+            if (self.manifest.last_server_tx_ns > 0) {
+                self.last_tx_ns = @max(self.last_tx_ns, self.manifest.last_server_tx_ns);
+            } else if (self.manifest.seg_count > 0) {
+                // Pre-existing manifest written before last_server_tx_ns existed:
+                // inspect segment flags via 4-byte pread without mapping sealed files.
+                var sealed_server_tx_ns: i64 = 0;
+                for (self.manifest.segments[0..self.manifest.seg_count]) |entry| {
+                    if (entry.max_tx_ns <= sealed_server_tx_ns) continue;
+                    var pbuf: [sys.max_path_bytes]u8 = undefined;
+                    const path = try formatSegPath(&pbuf, self.dir, entry.seg_id, "sealed");
+                    const sfd = self.fs.open(path, .read) catch |e| return ioErr(e, error.OpenFailed);
+                    defer self.fs.close(sfd);
+                    var fbuf: [4]u8 = undefined;
+                    const n = self.fs.pread(sfd, &fbuf, @offsetOf(fmt.SegmentHeader, "flags")) catch |e| return ioErr(e, error.OpenFailed);
+                    if (n == 4 and (std.mem.readInt(u32, &fbuf, .little) & fmt.SEG_FLAG_SERVER_TX_NS) != 0) {
+                        sealed_server_tx_ns = entry.max_tx_ns;
+                    }
+                }
+                self.manifest.last_server_tx_ns = sealed_server_tx_ns;
+                self.last_tx_ns = @max(self.last_tx_ns, sealed_server_tx_ns);
+            }
             try self.removeOrphans();
         } else {
             fs.truncate(mfd, 2 * fmt.PAGE_SIZE) catch |e| return ioErr(e, error.TruncateFailed);
@@ -244,6 +268,7 @@ pub const StoreWriter = struct {
         self.clearAttrMap();
         self.attr_map.deinit(self.gpa);
         self.attr_keys.deinit(self.gpa);
+        self.superseded_sealed.deinit(self.gpa);
         if (self.manifest_fd >= 0) {
             self.fs.close(self.manifest_fd);
             self.manifest_fd = -1;
@@ -342,20 +367,6 @@ pub const StoreWriter = struct {
         self.hot_created_ns = self.fs.nowNs();
     }
 
-    /// Resumes the server clock only from sealed segments it stamped itself:
-    /// a producer-stamped segment's max_tx_ns can lie far in the future.
-    fn resumeServerClock(self: *StoreWriter) StoreError!void {
-        for (self.manifest.segments[0..self.manifest.seg_count]) |entry| {
-            if (entry.max_tx_ns <= self.last_tx_ns) continue;
-            var pbuf: [sys.max_path_bytes]u8 = undefined;
-            const path = try formatSegPath(&pbuf, self.dir, entry.seg_id, "sealed");
-            const m = try self.mapSealed(path);
-            defer self.fs.unmap(m);
-            const shdr: *const fmt.SegmentHeader = @ptrCast(m.ptr);
-            if (m.len >= fmt.PAGE_SIZE and shdr.flags & fmt.SEG_FLAG_SERVER_TX_NS != 0) self.last_tx_ns = entry.max_tx_ns;
-        }
-    }
-
     /// Maps a sealed segment read-only. The mapping outlives the handle.
     fn mapSealed(self: *StoreWriter, path: []const u8) StoreError![]align(fmt.PAGE_SIZE) u8 {
         const fd = self.fs.open(path, .read) catch |e| return ioErr(e, error.OpenFailed);
@@ -438,13 +449,20 @@ pub const StoreWriter = struct {
         self.manifest_sync_pending = false;
     }
 
-    /// Once a durable manifest no longer names it, the hot segment a seal
-    /// left behind goes.
+    /// Once a durable manifest no longer names them, superseded hot and sealed
+    /// segment files go.
     fn dropSupersededHot(self: *StoreWriter) StoreError!void {
-        const id = self.superseded_hot orelse return;
-        var buf: [sys.max_path_bytes]u8 = undefined;
-        self.fs.unlink(try formatSegPath(&buf, self.dir, id, "hot")) catch |e| if (e == error.Crashed) return error.Crashed;
-        self.superseded_hot = null;
+        if (self.superseded_hot) |id| {
+            var buf: [sys.max_path_bytes]u8 = undefined;
+            self.fs.unlink(try formatSegPath(&buf, self.dir, id, "hot")) catch |e| if (e == error.Crashed) return error.Crashed;
+            self.superseded_hot = null;
+        }
+        while (self.superseded_sealed.items.len > 0) {
+            const id = self.superseded_sealed.items[self.superseded_sealed.items.len - 1];
+            var buf: [sys.max_path_bytes]u8 = undefined;
+            self.fs.unlink(try formatSegPath(&buf, self.dir, id, "sealed")) catch |e| if (e == error.Crashed) return error.Crashed;
+            _ = self.superseded_sealed.pop();
+        }
     }
 
     /// Re-opens an existing hot segment after restart or crash, verifying the
@@ -456,24 +474,28 @@ pub const StoreWriter = struct {
             error.FileNotFound => return self.createFreshHotSegment(seg_id),
             else => return ioErr(e, error.OpenFailed),
         };
-        errdefer self.fs.close(fd);
+        var fd_open = true;
+        errdefer if (fd_open) self.fs.close(fd);
 
         const size = self.fs.size(fd) catch |e| return ioErr(e, error.OpenFailed);
         if (size < fmt.PAGE_SIZE) {
-            try self.createFreshHotSegment(seg_id);
             self.fs.close(fd);
-            return;
+            fd_open = false;
+            return self.createFreshHotSegment(seg_id);
         }
         const total_len: usize = @intCast(size);
         const mapped = self.fs.map(fd, total_len, true) catch |e| return ioErr(e, error.MmapFailed);
+        var map_open = true;
+        errdefer if (map_open) self.fs.unmap(mapped);
         const base = mapped.ptr;
 
         const hdr: *fmt.SegmentHeader = @ptrCast(base);
         if (!std.mem.eql(u8, &hdr.magic, &fmt.SEG_MAGIC) or hdr.version != fmt.FORMAT_VERSION or hdr.state != fmt.SEG_STATE_HOT) {
             self.fs.unmap(mapped);
-            try self.createFreshHotSegment(seg_id);
+            map_open = false;
             self.fs.close(fd);
-            return;
+            fd_open = false;
+            return self.createFreshHotSegment(seg_id);
         }
         const src = hotSrcColumn(hdr, base, total_len);
         const dict_log = if (src != null) hotDictLog(hdr, base, total_len) else null;
@@ -569,7 +591,9 @@ pub const StoreWriter = struct {
         }
 
         self.hot_fd = fd;
+        fd_open = false;
         self.hot_map = base[0..total_len];
+        map_open = false;
         self.hot_hdr = hdr;
         self.hot_created_ns = if (valid_datoms > 0) min_ns else self.fs.nowNs();
         // A producer-stamped tx_ns can lie far in the future; resuming from it
@@ -1024,6 +1048,9 @@ pub const StoreWriter = struct {
         self.manifest.seg_count = idx + 1;
         self.manifest.hot_seg_id = new_hot_id;
         self.manifest.hot_min_tx_seq = self.manifest.next_tx_seq;
+        if ((hdr.flags & fmt.SEG_FLAG_SERVER_TX_NS) != 0) {
+            self.manifest.last_server_tx_ns = @max(self.manifest.last_server_tx_ns, hdr.max_tx_ns);
+        }
 
         self.persistManifest(&before) catch |e| {
             // The slot is written (only its sync failed), so the old hot
@@ -1031,6 +1058,12 @@ pub const StoreWriter = struct {
             if (self.manifest.hot_seg_id == new_hot_id) {
                 self.unmapHot();
                 self.superseded_hot = sealed_id;
+            } else {
+                // Manifest did not advance; remove the uncommitted sealed file.
+                var ubuf: [sys.max_path_bytes]u8 = undefined;
+                if (formatSegPath(&ubuf, self.dir, sealed_id, "sealed")) |upath| {
+                    self.fs.unlink(upath) catch {};
+                } else |_| {}
             }
             return e;
         };
@@ -1207,9 +1240,14 @@ pub const StoreWriter = struct {
         const fs = self.fs;
         const fd = fs.open(tmp_path, .create_trunc) catch |e| return ioErr(e, error.OpenFailed);
         var fd_open = true;
+        var renamed = false;
         errdefer {
             if (fd_open) fs.close(fd);
-            fs.unlink(tmp_path) catch {};
+            if (renamed) {
+                fs.unlink(final_path) catch {};
+            } else {
+                fs.unlink(tmp_path) catch {};
+            }
         }
 
         var off: u64 = 0;
@@ -1228,6 +1266,7 @@ pub const StoreWriter = struct {
         fd_open = false;
 
         fs.rename(tmp_path, final_path) catch |e| return ioErr(e, error.RenameFailed);
+        renamed = true;
         // The manifest about to name this file must not outlive its name.
         if (self.cfg.fsync_enabled) fs.syncDir(self.dir) catch |e| return ioErr(e, error.SyncFailed);
     }
@@ -1290,9 +1329,20 @@ pub const StoreWriter = struct {
         var removed_total: usize = 0;
         var old_to_unlink: std.ArrayListUnmanaged(u64) = .empty;
         defer old_to_unlink.deinit(self.gpa);
+        var new_written: std.ArrayListUnmanaged(u64) = .empty;
+        defer new_written.deinit(self.gpa);
+        var committed = false;
+        errdefer if (!committed) {
+            for (new_written.items) |nid| {
+                var ubuf: [sys.max_path_bytes]u8 = undefined;
+                const upath = formatSegPath(&ubuf, self.dir, nid, "sealed") catch continue;
+                self.fs.unlink(upath) catch {};
+            }
+        };
 
         var new_segs: [fmt.MAX_MANIFEST_SEGS]fmt.ManifestSegEntry = std.mem.zeroes([fmt.MAX_MANIFEST_SEGS]fmt.ManifestSegEntry);
         var new_seg_count: u32 = 0;
+        var next_seg_id = self.manifest.next_seg_id;
 
         for (self.manifest.segments[0..self.manifest.seg_count]) |seg_entry| {
             var pbuf: [sys.max_path_bytes]u8 = undefined;
@@ -1373,10 +1423,12 @@ pub const StoreWriter = struct {
                     }
                 }
 
-                const new_id = self.manifest.next_seg_id;
-                self.manifest.next_seg_id += 1;
+                new_written.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+                const new_id = next_seg_id;
+                next_seg_id += 1;
                 const shdr0: *const fmt.SegmentHeader = @ptrCast(base);
                 try self.writeSealedFile(new_id, kept.items, kept_src.items, shdr0.flags & fmt.SEG_FLAG_SERVER_TX_NS, new_arena.items, new_dict, min_ns, max_ns, min_seq, max_seq);
+                new_written.appendAssumeCapacity(new_id);
                 new_segs[new_seg_count] = .{
                     .seg_id = new_id,
                     .min_tx_ns = min_ns,
@@ -1392,7 +1444,17 @@ pub const StoreWriter = struct {
             const before = self.manifest;
             self.manifest.segments = new_segs;
             self.manifest.seg_count = new_seg_count;
-            try self.persistManifest(&before);
+            self.manifest.next_seg_id = next_seg_id;
+            self.persistManifest(&before) catch |e| {
+                // If pwrite landed (only sync failed), the new manifest names
+                // new_written; keep them and defer unlinking old_to_unlink until settle.
+                if (self.manifest.gen != before.gen) {
+                    committed = true;
+                    self.superseded_sealed.appendSlice(self.gpa, old_to_unlink.items) catch {};
+                }
+                return e;
+            };
+            committed = true;
 
             for (old_to_unlink.items) |old_id| {
                 var ubuf: [sys.max_path_bytes]u8 = undefined;
@@ -1607,13 +1669,20 @@ pub const StoreWriter = struct {
         }
 
         const new_id = self.manifest.next_seg_id;
-        self.manifest.next_seg_id += 1;
         try self.writeSealedFile(new_id, tlog.items, src.items, clock_flag, arena.items, dict.items, min_ns, max_ns, min_seq, max_seq);
+        var committed = false;
+        errdefer if (!committed) {
+            var ubuf: [sys.max_path_bytes]u8 = undefined;
+            if (formatSegPath(&ubuf, self.dir, new_id, "sealed")) |upath| {
+                self.fs.unlink(upath) catch {};
+            } else |_| {}
+        };
 
         const before = self.manifest;
         var old_ids: [fmt.MAX_MANIFEST_SEGS]u64 = undefined;
         const removed = end - start;
         for (self.manifest.segments[start..end], 0..) |e, i| old_ids[i] = e.seg_id;
+        self.manifest.next_seg_id = new_id + 1;
         self.manifest.segments[start] = .{
             .seg_id = new_id,
             .min_tx_ns = min_ns,
@@ -1625,7 +1694,14 @@ pub const StoreWriter = struct {
         std.mem.copyForwards(fmt.ManifestSegEntry, self.manifest.segments[start + 1 .. count - removed + 1], self.manifest.segments[end..count]);
         @memset(self.manifest.segments[count - removed + 1 .. count], std.mem.zeroes(fmt.ManifestSegEntry));
         self.manifest.seg_count = @intCast(count - removed + 1);
-        try self.persistManifest(&before);
+        self.persistManifest(&before) catch |e| {
+            if (self.manifest.gen != before.gen) {
+                committed = true;
+                self.superseded_sealed.appendSlice(self.gpa, old_ids[0..removed]) catch {};
+            }
+            return e;
+        };
+        committed = true;
 
         for (old_ids[0..removed]) |sid| {
             var ubuf: [sys.max_path_bytes]u8 = undefined;
