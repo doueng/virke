@@ -48,6 +48,9 @@ pub fn build(b: *std.Build) void {
     const sim = b.option(bool, "sim", "Deterministic simulation hooks in sys and sim (default false)") orelse false;
     const sim_options = b.addOptions();
     sim_options.addOption(bool, "sim", sim);
+    // Tier 1 (--fast) skips the multi-minute 5-year unoptimized Debug DST soak
+    // (test/facts_dst_test.zig); default `zig build test` and full `./check.sh` keep it.
+    const fast = b.option(bool, "fast", "Skip multi-minute 5-year Debug DST soak (used by check.sh --fast)") orelse false;
 
     // A module joins only when two or more projects use it.
     // `tests` are the test files beyond test/<name>_test.zig, and
@@ -98,6 +101,7 @@ pub fn build(b: *std.Build) void {
             if (tracy and !libc and std.mem.eql(u8, m.name, "trace")) continue;
             const main_test = b.fmt("test/{s}_test.zig", .{m.name});
             for ([_][]const []const u8{ &.{main_test}, m.tests }) |files| for (files) |file| {
+                if (fast and std.mem.eql(u8, file, "test/facts_dst_test.zig")) continue;
                 const test_mod = b.createModule(.{
                     .root_source_file = b.path(file),
                     .target = target,
