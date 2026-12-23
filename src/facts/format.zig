@@ -196,15 +196,21 @@ pub const SegmentHeader = extern struct {
     file_crc32: u32,
     /// SEG_FLAG_* bits. Zero in segments sealed before the flags existed.
     flags: u32,
+    bloom: [BLOOM_BYTES]u8,
+    zones: [MAX_ZONES]ZoneEntry,
     /// Offset of the producer-time column (SEG_FLAG_PRODUCER_NS): one i64 per
     /// T-log datom, in T-log order. Zero in segments written before it.
     src_off: u64,
-    bloom: [BLOOM_BYTES]u8,
-    zones: [MAX_ZONES]ZoneEntry,
     _page_pad: [PAGE_SIZE - 192 - BLOOM_BYTES - MAX_ZONES * @sizeOf(ZoneEntry)]u8,
 };
 comptime {
     std.debug.assert(@sizeOf(SegmentHeader) == PAGE_SIZE);
+    // FORMAT_VERSION 1 stores already on disk have these offsets. A field put
+    // before the bloom filter moves it, and every entity lookup in an older
+    // segment then finds nothing, without an error. New fields go after zones,
+    // where older segments hold zeros.
+    std.debug.assert(@offsetOf(SegmentHeader, "bloom") == 184);
+    std.debug.assert(@offsetOf(SegmentHeader, "zones") == 184 + BLOOM_BYTES);
 }
 
 /// The T-log is ordered by (tx_ns, tx_seq), so a time range is a binary
