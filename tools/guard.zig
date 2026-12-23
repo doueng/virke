@@ -174,16 +174,18 @@ fn reportLive(_: void, file: []const u8, s: []const u8) void {
     fail("live", file, "\"{s}\" is a live system path; resolve it through virke's runtime_ctx (or the project's paths.zig)", .{s});
 }
 
-/// Whether `text` repeats most of `module`'s lines.
-pub fn isCopy(module: *const Module, text: []const u8) bool {
-    var hits: usize = 0;
+/// Whether `text` repeats most of `module`'s distinct lines.
+pub fn isCopy(gpa: std.mem.Allocator, module: *const Module, text: []const u8) !bool {
+    const total = module.lines.count();
+    if (total == 0) return false;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(gpa);
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         const t = significant(line) orelse continue;
-        if (module.lines.contains(t)) hits += 1;
+        if (module.lines.contains(t)) try seen.put(gpa, t, {});
     }
-    const total: f64 = @floatFromInt(module.lines.count());
-    return total > 0 and @as(f64, @floatFromInt(hits)) >= copy_share * total;
+    return @as(f64, @floatFromInt(seen.count())) >= copy_share * @as(f64, @floatFromInt(total));
 }
 
 pub fn loadModule(gpa: std.mem.Allocator, name: []const u8, text: []const u8) !Module {
@@ -246,7 +248,7 @@ pub fn main(init: std.process.Init) !void {
         checkImports(path, text);
         if (std.mem.eql(u8, e.basename, "build.zig")) checkBuild(path, text);
         if (!liveAllowed(path, e.basename, allowed_live.items)) scanLive(path, text, {}, reportLive);
-        for (modules.items) |*m| if (isCopy(m, text))
+        for (modules.items) |*m| if (try isCopy(gpa, m, text))
             fail("copy", path, "repeats virke's {s}; import virke's module instead", .{m.name});
     }
     // Silent when clean, as a build step should be.
@@ -268,8 +270,10 @@ test "copy: most of a module's lines is a copy, a few shared lines are not" {
     const gpa = std.testing.allocator;
     var m = try loadModule(gpa, "sys.zig", "pub fn close(fd: fd_t) void {\n    _ = system.close(fd);\n}\npub fn write(fd: fd_t, bytes: []const u8) Error!usize {\n");
     defer m.lines.deinit(gpa);
-    try std.testing.expect(isCopy(&m, "pub fn close(fd: fd_t) void {\npub fn write(fd: fd_t, bytes: []const u8) Error!usize {\n"));
-    try std.testing.expect(!isCopy(&m, "pub fn close(fd: fd_t) void {\nconst other_line_here = 1234567;\n"));
+    try std.testing.expect(try isCopy(gpa, &m, "pub fn close(fd: fd_t) void {\npub fn write(fd: fd_t, bytes: []const u8) Error!usize {\n"));
+    try std.testing.expect(!try isCopy(gpa, &m, "pub fn close(fd: fd_t) void {\nconst other_line_here = 1234567;\n"));
+    // Repeating one boilerplate line many times must not trip isCopy.
+    try std.testing.expect(!try isCopy(gpa, &m, "pub fn close(fd: fd_t) void {\npub fn close(fd: fd_t) void {\npub fn close(fd: fd_t) void {\npub fn close(fd: fd_t) void {\n"));
 }
 
 /// Replay a failing scanLive case by setting this to the seed it printed.
