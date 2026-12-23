@@ -109,10 +109,23 @@ pub fn checkBuild(file: []const u8, text: []const u8) void {
 /// them (virke's runtime_ctx, or a project's own paths module).
 const live_path_modules = [_][]const u8{ "runtime_ctx.zig", "paths.zig" };
 
-/// Whether a string literal's contents name a live system path.
+/// Immutable Guix OS paths under /run: read-only system generations (fonts,
+/// icons, binaries, locales), not mutable daemon sockets or runtime state.
+const immutable_run_prefixes = [_][]const u8{
+    "/run/current-system",
+};
+
+fn hasPathPrefix(s: []const u8, prefix: []const u8) bool {
+    return std.mem.startsWith(u8, s, prefix) and (s.len == prefix.len or s[prefix.len] == '/');
+}
+
+/// Whether a string literal's contents name a mutable live system path.
 pub fn isLivePath(s: []const u8) bool {
+    for (immutable_run_prefixes) |imm| {
+        if (hasPathPrefix(s, imm)) return false;
+    }
     for ([_][]const u8{ "/run", "/sys/fs/bpf" }) |root| {
-        if (std.mem.startsWith(u8, s, root) and (s.len == root.len or s[root.len] == '/')) return true;
+        if (hasPathPrefix(s, root)) return true;
     }
     return false;
 }
@@ -274,8 +287,8 @@ test "PBT: scanLive reports exactly the live-path string literals in code, not i
     const gpa = std.testing.allocator;
     // Literal contents: live ones, near misses that are not live, and
     // escapes that a naive scan would end a literal at.
-    const live = [_][]const u8{ "/run", "/run/", "/run/user/1000/x.sock", "/sys/fs/bpf", "/sys/fs/bpf/virke/map" };
-    const not_live = [_][]const u8{ "/runner", "/tmp/run/x", "run/x", "/sys/fs/bpfx", "/sys/fs", "", "a\\\"/run/b", "//run" };
+    const live = [_][]const u8{ "/run", "/run/", "/run/user/1000/x.sock", "/run/current-system-evil/sock", "/sys/fs/bpf", "/sys/fs/bpf/virke/map" };
+    const not_live = [_][]const u8{ "/runner", "/tmp/run/x", "run/x", "/run/current-system", "/run/current-system/profile/share/fonts", "/run/current-system/profile/bin", "/sys/fs/bpfx", "/sys/fs", "", "a\\\"/run/b", "//run" };
     const Found = struct {
         list: std.ArrayList([]const u8) = .empty,
         fn add(self: *@This(), _: []const u8, s: []const u8) void {

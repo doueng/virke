@@ -77,7 +77,7 @@ test "PBT: isolated paths stay inside the sandbox, live paths under their system
     // "/tmp/..", "/." and "." name "/" or the working directory to the kernel.
     const sandboxes = [_][]const u8{ "/tmp/sbx", "/tmp/sbx/", "rel/sbx", "", "/", "//", "/tmp/a/../b", "/tmp/..", "/tmp/../", "/.", ".", "./", "/tmp/./sbx", "/a/../.." };
     const xdgs = [_]?[]const u8{ null, "/run/user/1000", "/run/user/1000/", "/home/u/rt" };
-    var reach: [4]usize = @splat(0); // ok isolated, ok live, escape refused, no sandbox
+    var reach: [5]usize = @splat(0); // ok isolated mutable, ok live, escape refused, no sandbox, ok isolated system_profile
     for (0..5000) |_| {
         var rb: [128]u8 = undefined;
         const rel = drawRel(r, &rb);
@@ -107,8 +107,13 @@ test "PBT: isolated paths stay inside the sandbox, live paths under their system
             const np = normalize(&nb, p);
             const ns = normalize(&pb, sbx);
             try std.testing.expect(ns.len > 0 and !std.mem.eql(u8, ns, "/"));
-            try std.testing.expect(under(np, ns));
-            reach[0] += 1;
+            if (root == .system_profile) {
+                try std.testing.expect(std.mem.eql(u8, np, "/run/current-system/profile") or under(np, "/run/current-system/profile"));
+                reach[4] += 1;
+            } else {
+                try std.testing.expect(under(np, ns));
+                reach[0] += 1;
+            }
             // pathZ is path plus a NUL, and a buffer too small is an error,
             // never a cut path a daemon would then open.
             var zb: [256]u8 = undefined;
@@ -144,6 +149,7 @@ test "PBT: isolated paths stay inside the sandbox, live paths under their system
             .run => "/run",
             .bpf => "/sys/fs/bpf",
             .user_runtime => std.mem.trimEnd(u8, xdg orelse "/run/user/1000", "/"),
+            .system_profile => "/run/current-system/profile",
         };
         if (live.path(&out, root, rel)) |p| {
             try std.testing.expect(!escapes and live.isLive());

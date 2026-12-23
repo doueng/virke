@@ -12,12 +12,15 @@ const sys = @import("sys");
 
 /// The system directories a daemon may need.
 pub const Root = enum {
-    /// System-wide runtime state (/run).
+    /// System-wide mutable runtime state (/run).
     run,
     /// The pinned BPF filesystem (/sys/fs/bpf).
     bpf,
-    /// The user's runtime directory ($XDG_RUNTIME_DIR, else /run/user/<uid>).
+    /// The user's mutable runtime directory ($XDG_RUNTIME_DIR, else /run/user/<uid>).
     user_runtime,
+    /// Immutable Guix system profile (/run/current-system/profile): fonts,
+    /// icons, binaries, and other read-only OS assets. Never sandbox-prefixed.
+    system_profile,
 };
 
 pub const Error = error{
@@ -81,6 +84,7 @@ pub const Ctx = union(enum) {
     }
 
     fn writeRoot(self: Ctx, w: *std.Io.Writer, root: Root) std.Io.Writer.Error!void {
+        if (root == .system_profile) return w.writeAll("/run/current-system/profile");
         switch (self) {
             .live => |l| switch (root) {
                 .run => try w.writeAll("/run"),
@@ -89,6 +93,7 @@ pub const Ctx = union(enum) {
                     try w.writeAll(std.mem.trimEnd(u8, x, "/"))
                 else
                     try w.print("/run/user/{d}", .{l.uid}),
+                .system_profile => unreachable,
             },
             .isolated => |i| {
                 try w.writeAll(trimmedSandbox(i.sandbox));
@@ -96,6 +101,7 @@ pub const Ctx = union(enum) {
                     .run => "/run",
                     .bpf => "/sys/fs/bpf",
                     .user_runtime => "/user-runtime",
+                    .system_profile => unreachable,
                 });
             },
         }

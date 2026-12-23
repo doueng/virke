@@ -5,3 +5,5 @@ const sibling = @import("../src/util/util.zig");
 const not_live = "/runner/x";
 const quote = '"';
 const moved = "/tmp/run/x";
+const sys_fonts = "/run/current-system/profile/share/fonts";
+const sys_bin = "/run/current-system/profile/bin";
