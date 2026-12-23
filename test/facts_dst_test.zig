@@ -101,6 +101,8 @@ const Stats = struct {
     batch_limit_changes: u64 = 0,
     rollups_after_sync_error: u64 = 0,
     power_cuts_after_unsynced: u64 = 0,
+    /// Restarts on a disk too full for the hot segment the manifest names.
+    opens_without_hot: u64 = 0,
     forgets: u64 = 0,
     forget_map_errors: u64 = 0,
     /// Forgets that succeeded after a mapping fault failed them.
@@ -222,9 +224,8 @@ const Sim = struct {
         }
         const result = w.appendBatch(items, durable);
         // A seal inside appendBatch made everything before this batch durable,
-        // unless its manifest never synced.
-        const seal_unsynced = if (result) |_| false else |e| e == error.SyncFailed;
-        if (w.manifest.hot_seg_id != hot_before and !seal_unsynced) {
+        // unless its manifest never synced: that sync failed or a crash cut it off.
+        if (w.manifest.hot_seg_id != hot_before and !w.manifest_sync_pending) {
             for (s.model.recs.items[0..first]) |*r| r.status = .durable;
         }
         if (result) |_| {
@@ -263,9 +264,18 @@ const Sim = struct {
     fn seal(s: *Sim) !void {
         // A seal syncs the sealed file, then the manifest: either may fail.
         if (s.rng.chance(20_000)) s.fsim.sync_fail_in = s.rng.range(1, 3);
+        // Room for the sealed file but not for the next hot segment.
+        if (s.rng.chance(1_000)) s.fsim.full_after_rename_to = ".sealed";
+        defer s.fsim.full_after_rename_to = null;
         s.writer().sealCurrentHot() catch |e| switch (e) {
             error.NoSpaceLeft => {
                 s.stats.enospc_errors += 1;
+                // Die with the disk still full and no hot segment; the store
+                // must open all the same.
+                if (s.writer().hot_hdr == null and s.rng.chance(500_000)) {
+                    s.fsim.crash();
+                    return error.Crashed;
+                }
                 return;
             },
             // Nothing is acknowledged by a seal, so the writer goes on; what
@@ -415,6 +425,7 @@ const Sim = struct {
             }
         }
         s.strays = false;
+        if (s.w.?.hot_hdr == null) s.stats.opens_without_hot += 1;
         try s.verify(true);
         try s.checkNoOrphans();
         // Die again soon, while appends still go to the hot segment made
@@ -691,8 +702,8 @@ fn runDst(gpa: std.mem.Allocator, seed: u64, hours: u64) !Stats {
     out.torn_pages = fsim.stats.torn_pages;
     out.crashes_after_install = fsim.stats.crashes_after_install;
     std.debug.print(
-        "facts DST seed={d}: {d}h, {d} seals, {d} records kept, {d} restarts ({d} power cuts, {d} after a sealed install), {d} torn pages, {d} ENOSPC errors, {d} sync errors ({d} in seals), {d} batch-limit changes, {d} unsynced lost, {d} uncertain kept, {d} wall steps back, {d} month roll-ups, {d} forgets ({d} mapping faults, {d} done after one), {d} scans, max {d} manifest entries\n",
-        .{ seed, out.hours, out.seals, out.records, out.restarts, out.power_losses, out.crashes_after_install, out.torn_pages, out.enospc_errors, out.sync_errors, out.seal_sync_errors, out.batch_limit_changes, out.lost_unsynced, out.uncertain_kept, out.wall_steps_back, out.month_rollups, out.forgets, out.forget_map_errors, out.forgets_after_map_error, out.queries, out.max_segs },
+        "facts DST seed={d}: {d}h, {d} seals, {d} records kept, {d} restarts ({d} power cuts, {d} after a sealed install), {d} torn pages, {d} ENOSPC errors, {d} sync errors ({d} in seals), {d} batch-limit changes, {d} unsynced lost, {d} uncertain kept, {d} wall steps back, {d} month roll-ups, {d} opens without a hot segment, {d} forgets ({d} mapping faults, {d} done after one), {d} scans, max {d} manifest entries\n",
+        .{ seed, out.hours, out.seals, out.records, out.restarts, out.power_losses, out.crashes_after_install, out.torn_pages, out.enospc_errors, out.sync_errors, out.seal_sync_errors, out.batch_limit_changes, out.lost_unsynced, out.uncertain_kept, out.wall_steps_back, out.month_rollups, out.opens_without_hot, out.forgets, out.forget_map_errors, out.forgets_after_map_error, out.queries, out.max_segs },
     );
     return out;
 }
@@ -714,6 +725,7 @@ test "DST: five years of hourly seals from concurrent producers survive crashes,
     try std.testing.expect(st.power_cuts_after_unsynced > 0);
     try std.testing.expect(st.wall_steps_back > 0);
     try std.testing.expect(st.monotonic_stamps > 0);
+    try std.testing.expect(st.opens_without_hot > 0);
     try std.testing.expect(st.forgets > 0);
     try std.testing.expect(st.forget_map_errors > 0);
     try std.testing.expect(st.forgets_after_map_error > 0);

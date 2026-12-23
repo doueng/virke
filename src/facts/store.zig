@@ -213,7 +213,12 @@ pub const StoreWriter = struct {
             // The last process may have died between writing this slot and
             // syncing it; orphans go and appends start only once it is durable.
             if (cfg.fsync_enabled) try self.settleSlot(&l.slot);
-            try self.openOrRecoverHotSegment(self.manifest.hot_seg_id);
+            self.openOrRecoverHotSegment(self.manifest.hot_seg_id) catch |e| switch (e) {
+                // Only a missing hot segment needs room; readers still work and
+                // the next append makes it, as after a seal on a full disk.
+                error.NoSpaceLeft => {},
+                else => return e,
+            };
             try self.resumeServerClock();
             try self.removeOrphans();
         } else {
@@ -455,8 +460,9 @@ pub const StoreWriter = struct {
 
         const size = self.fs.size(fd) catch |e| return ioErr(e, error.OpenFailed);
         if (size < fmt.PAGE_SIZE) {
+            try self.createFreshHotSegment(seg_id);
             self.fs.close(fd);
-            return self.createFreshHotSegment(seg_id);
+            return;
         }
         const total_len: usize = @intCast(size);
         const mapped = self.fs.map(fd, total_len, true) catch |e| return ioErr(e, error.MmapFailed);
@@ -465,8 +471,9 @@ pub const StoreWriter = struct {
         const hdr: *fmt.SegmentHeader = @ptrCast(base);
         if (!std.mem.eql(u8, &hdr.magic, &fmt.SEG_MAGIC) or hdr.version != fmt.FORMAT_VERSION or hdr.state != fmt.SEG_STATE_HOT) {
             self.fs.unmap(mapped);
+            try self.createFreshHotSegment(seg_id);
             self.fs.close(fd);
-            return self.createFreshHotSegment(seg_id);
+            return;
         }
         const src = hotSrcColumn(hdr, base, total_len);
         const dict_log = if (src != null) hotDictLog(hdr, base, total_len) else null;
@@ -1021,13 +1028,13 @@ pub const StoreWriter = struct {
             }
             return e;
         };
+        // The manifest names .sealed and the new .hot, so the old .hot goes
+        // first: a full disk may have no room for the new one beside it.
+        self.unmapHot();
+        self.superseded_hot = sealed_id;
+        try self.dropSupersededHot();
         // A failure here leaves no hot segment; the next append makes it.
         try self.createFreshHotSegment(new_hot_id);
-
-        // Remove superseded .hot file now that manifest points to .sealed + new .hot.
-        var old_hot_buf: [sys.max_path_bytes]u8 = undefined;
-        const old_hot = try formatSegPath(&old_hot_buf, self.dir, sealed_id, "hot");
-        self.fs.unlink(old_hot) catch |e| if (e == error.Crashed) return error.Crashed;
     }
 
     fn writeSealedFile(

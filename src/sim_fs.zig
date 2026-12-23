@@ -19,6 +19,8 @@
 //! not) and every later call fails with Crashed until reboot().
 //! `crash_after_rename_to` crashes the call after a rename onto a name with
 //! that suffix, the window between installing a file and pointing at it.
+//! `full_after_rename_to` instead leaves no room from then on, as when another
+//! program fills the disk; raise `capacity` to end it.
 //! `sync_fail_in` counts down sync calls; the one that reaches zero fails
 //! with Io and copies nothing to disk, as an fdatasync hitting a bad sector
 //! does, and the process lives on. `map_fail_in` does the same for map calls,
@@ -77,6 +79,7 @@ pub const SimFs = struct {
     crashed: bool = false,
     crash_in: ?u64 = null,
     crash_after_rename_to: ?[]const u8 = null,
+    full_after_rename_to: ?[]const u8 = null,
     sync_fail_in: ?u64 = null,
     map_fail_in: ?u64 = null,
     stats: Stats = .{},
@@ -209,7 +212,8 @@ pub const SimFs = struct {
 
     /// Works after a crash too: the kernel closes a dead process's files.
     pub fn close(self: *SimFs, h: i32) void {
-        const kv = self.handles.fetchRemove(h) orelse return;
+        // A real fd closed twice may by then be another file's.
+        const kv = self.handles.fetchRemove(h) orelse std.debug.panic("SimFs: handle {d} closed twice", .{h});
         kv.value.opens -= 1;
         self.release(kv.value);
     }
@@ -294,6 +298,9 @@ pub const SimFs = struct {
         f.live_names -= 1;
         try self.setName(&self.live, new, f, true);
         if (dies) return error.Crashed;
+        if (self.full_after_rename_to) |suffix| {
+            if (std.mem.endsWith(u8, new, suffix)) self.capacity = 0;
+        }
         if (self.crash_after_rename_to) |suffix| {
             if (std.mem.endsWith(u8, new, suffix) and self.crash_in == null) {
                 self.crash_in = 1;
