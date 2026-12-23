@@ -5,6 +5,7 @@
 //!   privacy — two-layer privacy & secret hygiene filter (attrs, env allowlist, URL scrubbing)
 //!   ring    — Tier A lock-free 256 KB per-producer SPSC shared-memory ring (~35 ns, 0 alloc)
 //!   store   — single-writer engine (hot segment append, crash recovery, EAVT/AVET sealing, A/B manifest, forgetEntity)
+//!   rollup  — (internal to store) which telemetry of segments older than 48 h survives compaction
 //!   reader  — zero-copy PROT_READ | MAP_SHARED reader (seqlock watermarks, fence EAVT/AVET, T-log, as-of)
 //!   fs      — the file operations the store and reader make, so a simulation can stand in
 //!   wire    — Tier B synchronous durable commit & control protocol over Unix socket (factd.sock)

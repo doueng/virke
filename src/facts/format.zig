@@ -260,6 +260,10 @@ pub const SEG_FLAG_SERVER_TX_NS: u32 = 1 << 2;
 /// The segment carries the producer-time column at post-zones src_off
 /// (offset 8376), preserving the v1 bloom (184) and zones (2232) layout.
 pub const SEG_FLAG_PRODUCER_NS_V2: u32 = 1 << 3;
+/// The segment's telemetry is already rolled up (rollup.zig), so hourly
+/// maintenance leaves the file alone. Readers need not know: a rolled-up
+/// segment is an ordinary one with fewer datoms.
+pub const SEG_FLAG_ROLLED_UP: u32 = 1 << 4;
 
 /// True for segments written during the T709 window (before T789 moved src_off
 /// after zones): legacy SEG_FLAG_PRODUCER_NS is set without V2, and post-zones

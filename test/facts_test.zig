@@ -1179,6 +1179,344 @@ test "property: compaction and the manifest cap preserve every read" {
     try std.testing.expect(reach.kw_across_segments > 0);
 }
 
+// Roll-up of warm segments, against a model that keeps, straight from the
+// promise, each hour's lowest, highest and newest sample. Set
+// `rollup_replay_seed` to the seed a failure prints. Soak: raise rollup_cases.
+const rollup_replay_seed: ?u64 = null;
+const rollup_cases: usize = 64;
+
+const RollValue = union(enum) { int: i64, float: f64, nan, boolean: bool, text: u8 };
+
+const RollDatom = struct {
+    tx_ns: i64,
+    entity: u64,
+    attr: usize,
+    op: fmt.OpKind,
+    durable: bool,
+    val: RollValue,
+
+    /// null when the two are not ordered against each other.
+    fn order(a: RollDatom, b: RollDatom) ?std.math.Order {
+        if (std.meta.activeTag(a.val) != std.meta.activeTag(b.val)) return null;
+        return switch (a.val) {
+            .int => |v| std.math.order(v, b.val.int),
+            .float => |v| std.math.order(v, b.val.float),
+            .boolean => |v| std.math.order(@intFromBool(v), @intFromBool(b.val.boolean)),
+            .text, .nan => null,
+        };
+    }
+};
+
+const roll_attrs = [_]struct { ns: []const u8, name: []const u8, rolls: bool }{
+    .{ .ns = "proc", .name = "pss-kb", .rolls = true },
+    .{ .ns = "segel", .name = "frame-draw-us", .rolls = true },
+    .{ .ns = "segel", .name = "checkpoint", .rolls = true },
+    // Names next to the ones that roll up.
+    .{ .ns = "segel", .name = "frame", .rolls = false },
+    .{ .ns = "segel", .name = "checkpoint-note", .rolls = false },
+    .{ .ns = "process", .name = "pss-kb", .rolls = false },
+    .{ .ns = "varv", .name = "worker-state", .rolls = false },
+};
+
+const RollReach = struct {
+    dropped: usize = 0,
+    warm_whole: usize = 0,
+    merged_after_roll: usize = 0,
+    cold: usize = 0,
+    durable_kept: usize = 0,
+    retract_kept: usize = 0,
+    forgot_from_warm: usize = 0,
+};
+
+const roll_hour: i64 = std.time.ns_per_hour;
+
+fn rollSurvives(part: []const RollDatom, i: usize) bool {
+    const d = part[i];
+    if (!roll_attrs[d.attr].rolls or d.durable or d.op == .retract) return true;
+    var lowest = true;
+    var highest = true;
+    var newest = true;
+    const ordered = d.val != .text and d.val != .nan;
+    for (part, 0..) |o, j| {
+        if (j == i or o.entity != d.entity or o.attr != d.attr or o.durable or o.op == .retract) continue;
+        if (@divFloor(o.tx_ns, roll_hour) != @divFloor(d.tx_ns, roll_hour)) continue;
+        if (std.meta.activeTag(o.val) != std.meta.activeTag(d.val)) continue;
+        if (j > i) newest = false;
+        const ord = o.order(d) orelse continue;
+        if (ord == .lt or (ord == .eq and j > i)) lowest = false;
+        if (ord == .gt or (ord == .eq and j > i)) highest = false;
+    }
+    return newest or (ordered and (lowest or highest));
+}
+
+fn expectRollValue(want: RollDatom, seg: *const reader.MappedSegment, d: fmt.Datom) !void {
+    const an = seg.attrName(d.attr_id) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings(roll_attrs[want.attr].ns, an.ns);
+    try std.testing.expectEqualStrings(roll_attrs[want.attr].name, an.name);
+    try std.testing.expectEqual(want.tx_ns, d.tx_ns);
+    try std.testing.expectEqual(want.entity, d.entity);
+    try std.testing.expectEqual(want.op, d.op);
+    const leaf = if (d.val_kind == .snabb_leaf) seg.arenaSlice(@intCast(d.val_raw), d.val_len).? else undefined;
+    switch (want.val) {
+        .int => |v| try std.testing.expectEqual(v, if (d.val_kind == .snabb_leaf)
+            @as(*const fmt.SnabbLong, @ptrCast(@alignCast(leaf))).v
+        else
+            fmt.snabbGetFix(d.val_raw)),
+        .float => |v| try std.testing.expectEqual(v, if (d.val_kind == .snabb_leaf)
+            @as(*const fmt.SnabbDouble, @ptrCast(@alignCast(leaf))).v
+        else
+            @as(f64, @bitCast(d.val_raw))),
+        .nan => try std.testing.expect(std.math.isNan(if (d.val_kind == .snabb_leaf)
+            @as(*const fmt.SnabbDouble, @ptrCast(@alignCast(leaf))).v
+        else
+            @as(f64, @bitCast(d.val_raw)))),
+        .boolean => |v| try std.testing.expectEqual(fmt.snabbMakeBool(v), d.val_raw),
+        .text => |c| {
+            const s: *const fmt.SnabbStr = @ptrCast(@alignCast(leaf));
+            var buf: [32]u8 = undefined;
+            try std.testing.expectEqualStrings(rollText(&buf, c), s.bytes());
+        },
+    }
+}
+
+fn rollText(buf: *[32]u8, c: u8) []u8 {
+    const n = c % 33;
+    @memset(buf[0..n], 'a' + c % 26);
+    return buf[0..n];
+}
+
+/// Holds every sealed segment to the model (tx_seq i + 1 is model[i]), warm
+/// ones exactly. `rolled_before` is the latest cutoff any compaction had.
+fn checkRolledUp(gpa: std.mem.Allocator, dir: []const u8, model: []const RollDatom, now: i64, rolled_before: i64, reach: *RollReach) !void {
+    var rd = try reader.StoreReader.open(gpa, dir);
+    defer rd.close();
+    var next: usize = 0;
+    for (rd.sealed.items) |*sg| {
+        try std.testing.expectEqual(next + 1, sg.hdr.min_tx_seq);
+        const part = model[next..@intCast(sg.hdr.max_tx_seq)];
+        next += part.len;
+        const present = try gpa.alloc(bool, part.len);
+        defer gpa.free(present);
+        @memset(present, false);
+        for (sg.tlogSlice(sg.hdr.datom_count)) |d| {
+            const i: usize = @intCast(d.tx_seq - sg.hdr.min_tx_seq);
+            if (present[i]) return error.DuplicateDatom;
+            present[i] = true;
+            try expectRollValue(part[i], sg, d);
+        }
+        var newest: i64 = std.math.minInt(i64);
+        for (part) |d| newest = @max(newest, d.tx_ns);
+        const warm = newest < now - 48 * roll_hour;
+        if (warm) reach.warm_whole += 1 else reach.cold += 1;
+        for (part, present, 0..) |d, here, i| {
+            const survives = rollSurvives(part, i);
+            if (warm) {
+                try std.testing.expectEqual(survives, here);
+            } else if (survives or d.tx_ns >= rolled_before) {
+                try std.testing.expect(here);
+            }
+            if (!here) reach.dropped += 1;
+            if (warm and roll_attrs[d.attr].rolls) {
+                if (d.durable) reach.durable_kept += 1;
+                if (d.op == .retract) reach.retract_kept += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(model.len, next);
+
+    // As of the end of an hour, nothing a roll-up drops may show.
+    for (model) |probe| {
+        const end = (@divFloor(probe.tx_ns, roll_hour) + 1) * roll_hour - 1;
+        var best: ?usize = null;
+        for (model, 0..) |d, i| {
+            if (d.entity == probe.entity and d.attr == probe.attr and d.tx_ns <= end) best = i;
+        }
+        const a = roll_attrs[probe.attr];
+        const got = rd.latestAttrAsOf(probe.entity, a.ns, a.name, end);
+        if (model[best.?].op == .retract) {
+            try std.testing.expect(got == null);
+        } else {
+            try std.testing.expectEqual(best.? + 1, (got orelse return error.TestExpectedEqual).datom.tx_seq);
+        }
+    }
+}
+
+fn runRollupCase(gpa: std.mem.Allocator, seed: u64, reach: *RollReach) !void {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+    var dbuf: [256]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dbuf, "/tmp/virke-facts-test-rollup-{x}", .{seed ^ @as(u64, @bitCast(@as(i64, @intCast(linux.getpid()))))});
+    try ring.ensureDir0700(dir);
+    var w = try store.StoreWriter.open(gpa, dir, .{
+        // Histories are producer-stamped so that they can span months.
+        .tx_clock = .producer,
+        .hot_max_datoms = 64,
+        .hot_max_arena = 16 * 1024,
+        .hot_max_dict = 16,
+        .hot_max_batches = 64,
+        .fsync_enabled = false,
+    });
+    defer {
+        const max_id = w.manifest.next_seg_id;
+        w.close();
+        unlinkStore(dir, max_id);
+    }
+
+    const size_menu = [_]usize{ 0, 1, 2, 3, 40, 300 };
+    // Days rolled up one by one and then merged as a month need weeks of
+    // history with compactions along the way; free draws seldom line that up.
+    const months = rng.uintLessThan(u8, 4) == 0;
+    const n = if (months) 300 else size_menu[rng.uintLessThan(usize, size_menu.len)];
+    const gap_menu = [_]i64{ 0, 1, std.time.ns_per_min, 10 * std.time.ns_per_min, roll_hour, 9 * roll_hour };
+    const max_gap = if (months) 9 * roll_hour else gap_menu[rng.uintLessThan(usize, gap_menu.len)];
+    const spread_menu = [_]i64{ 0, 1, 1000, fmt.SNABB_FIX_MAX };
+    const spread = spread_menu[rng.uintLessThan(usize, spread_menu.len)];
+    const n_attr = 1 + rng.uintLessThan(usize, roll_attrs.len);
+    const n_ent = 1 + rng.uintLessThan(u64, 3);
+    const seal_one_in = 1 + rng.uintLessThan(u32, if (months) 8 else 40);
+    const compact_one_in = 1 + rng.uintLessThan(u32, if (months) 20 else 60);
+    const mixed = rng.uintLessThan(u8, 4) == 0;
+    const case_shape = rng.uintLessThan(u8, 4);
+
+    var model: std.ArrayListUnmanaged(RollDatom) = .empty;
+    defer model.deinit(gpa);
+    const start_hour = @divFloor(@as(i64, 1_700_000_000) * std.time.ns_per_s, roll_hour);
+    // On, just before and just after the start of an hour, and anywhere.
+    const start_menu = [_]i64{ 0, -1, 1, rng.intRangeLessThan(i64, 0, 40 * 24 * roll_hour) };
+    var now = start_hour * roll_hour + start_menu[rng.uintLessThan(usize, start_menu.len)];
+    var rolled_before: i64 = std.math.minInt(i64);
+    while (model.items.len < n) {
+        if (max_gap > 0) now += rng.intRangeAtMost(i64, 0, max_gap);
+        // A ring drained late delivers samples older than the ones before.
+        const late = max_gap > 0 and rng.uintLessThan(u8, 8) == 0;
+        const durable = rng.uintLessThan(u8, 10) == 0;
+        const attr = rng.uintLessThan(usize, n_attr);
+        const v = rng.intRangeAtMost(i64, -spread, spread);
+        const shape = if (mixed) rng.uintLessThan(u8, 4) else case_shape;
+        const d: RollDatom = .{
+            .tx_ns = if (late) now - rng.intRangeAtMost(i64, 0, max_gap) else now,
+            .entity = 1 + rng.uintLessThan(u64, n_ent),
+            .attr = attr,
+            .op = switch (rng.uintLessThan(u8, 10)) {
+                0 => .retract,
+                1 => .keyframe,
+                else => .assert,
+            },
+            .durable = durable,
+            .val = switch (shape) {
+                0 => .{ .int = v },
+                1 => if (rng.uintLessThan(u8, 8) == 0) .nan else .{ .float = @as(f64, @floatFromInt(v)) / 8 },
+                2 => .{ .boolean = v > 0 },
+                else => .{ .text = @truncate(@as(u64, @bitCast(v))) },
+            },
+        };
+        var it: store.InputDatom = .{
+            .tx_ns = d.tx_ns,
+            .entity = d.entity,
+            .attr_ns = roll_attrs[attr].ns,
+            .attr_name = roll_attrs[attr].name,
+            .val_kind = .snabb_imm,
+            .op = d.op,
+        };
+        var b8: [8]u8 = undefined;
+        var text: [32]u8 = undefined;
+        const as_leaf = rng.boolean();
+        // Either sign: one keys above every number, the other below.
+        const nan = std.math.copysign(std.math.nan(f64), if (rng.boolean()) @as(f64, 1) else -1);
+        const float: f64 = if (d.val == .float) d.val.float else nan;
+        if (d.val == .text or (as_leaf and d.val != .boolean)) it.val_kind = .snabb_leaf;
+        switch (d.val) {
+            .int => |x| if (as_leaf) {
+                std.mem.writeInt(i64, &b8, x, .little);
+                it.val_raw = fmt.SNABB_TAG_LONG;
+                it.payload = &b8;
+            } else {
+                it.val_raw = fmt.snabbMakeFix(x);
+            },
+            .float, .nan => if (as_leaf) {
+                std.mem.writeInt(u64, &b8, @bitCast(float), .little);
+                it.val_raw = fmt.SNABB_TAG_DOUBLE;
+                it.payload = &b8;
+            } else {
+                it.val_kind = .f64_inline;
+                it.val_raw = @bitCast(float);
+            },
+            .boolean => |x| it.val_raw = fmt.snabbMakeBool(x),
+            .text => |c| {
+                it.val_raw = fmt.SNABB_TAG_STRING;
+                it.payload = rollText(&text, c);
+            },
+        }
+        _ = try w.appendBatch(&.{it}, durable);
+        try model.append(gpa, d);
+        if (rng.uintLessThan(u32, seal_one_in) == 0) try w.sealCurrentHot();
+        if (rng.uintLessThan(u32, compact_one_in) == 0) {
+            _ = try w.compactFinishedDays(now);
+            rolled_before = @max(rolled_before, now - 48 * roll_hour);
+        }
+    }
+    try w.sealCurrentHot();
+    // Around the moment the newest sample turns warm, and long after.
+    const age_menu = [_]i64{ 0, 48 * roll_hour, 48 * roll_hour + 1, 60 * 24 * roll_hour };
+    now += if (months) 60 * 24 * roll_hour else age_menu[rng.uintLessThan(usize, age_menu.len)];
+    var rolled_segs: usize = 0;
+    for (w.manifest.segments[0..w.manifest.seg_count]) |sg| {
+        if (sg.max_tx_ns < rolled_before) rolled_segs += 1;
+    }
+    const freed = try w.compactFinishedDays(now);
+    if (freed > 0 and rolled_segs >= 2) reach.merged_after_roll += 1;
+    rolled_before = @max(rolled_before, now - 48 * roll_hour);
+    try checkRolledUp(gpa, dir, model.items, now, rolled_before, reach);
+
+    // Nothing is left to do, so a second pass must not write a file.
+    const settled = w.manifest.next_seg_id;
+    try std.testing.expectEqual(@as(usize, 0), try w.compactFinishedDays(now));
+    try std.testing.expectEqual(settled, w.manifest.next_seg_id);
+
+    if (model.items.len == 0) return;
+    var before = try reader.StoreReader.open(gpa, dir);
+    defer before.close();
+    const gone = model.items[rng.uintLessThan(usize, model.items.len)].entity;
+    if (rolled_before > model.items[model.items.len - 1].tx_ns) reach.forgot_from_warm += 1;
+    _ = try w.forgetEntity(gone);
+    var after = try reader.StoreReader.open(gpa, dir);
+    defer after.close();
+    var want: std.ArrayListUnmanaged(u64) = .empty;
+    defer want.deinit(gpa);
+    var got: std.ArrayListUnmanaged(u64) = .empty;
+    defer got.deinit(gpa);
+    for (before.sealed.items) |*sg| for (sg.tlogSlice(sg.hdr.datom_count)) |d| {
+        if (d.entity != gone) try want.append(gpa, d.tx_seq);
+    };
+    for (after.sealed.items) |*sg| for (sg.tlogSlice(sg.hdr.datom_count)) |d| {
+        try got.append(gpa, d.tx_seq);
+        try expectRollValue(model.items[@intCast(d.tx_seq - 1)], sg, d);
+    };
+    try std.testing.expectEqualSlices(u64, want.items, got.items);
+}
+
+test "property: a warm roll-up keeps each hour's lowest, highest and newest sample and every other fact" {
+    const gpa = std.testing.allocator;
+    var reach = RollReach{};
+    if (rollup_replay_seed) |seed| return runRollupCase(gpa, seed, &reach);
+    var rnd: [8]u8 = undefined;
+    _ = linux.getrandom(&rnd, rnd.len, 0);
+    const base = std.mem.readInt(u64, &rnd, .little);
+    for (0..rollup_cases) |i| {
+        const seed = base +% i;
+        runRollupCase(gpa, seed, &reach) catch |e| {
+            std.debug.print("roll-up property failed: set rollup_replay_seed = 0x{x}\n", .{seed});
+            return e;
+        };
+    }
+    inline for (@typeInfo(RollReach).@"struct".field_names) |name| {
+        if (@field(reach, name) == 0) {
+            std.debug.print("never reached: {s} (base seed 0x{x})\n", .{ name, base });
+            return error.ReachMissed;
+        }
+    }
+}
+
 // Real Unix socket, real client: every reply length an old (56-byte) or new
 // (64-byte) daemon could send, plus every short one. Old daemons read as
 // failed_ring_batches = 0, so a rebuilt client works until factd restarts.

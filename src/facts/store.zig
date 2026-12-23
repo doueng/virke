@@ -9,6 +9,7 @@ const fmt = @import("format.zig");
 const privacy = @import("privacy.zig");
 const ring = @import("ring.zig");
 const fsmod = @import("fs.zig");
+const rollup = @import("rollup.zig");
 
 pub const StoreError = error{
     DirCreateFailed,
@@ -1083,8 +1084,9 @@ pub const StoreWriter = struct {
         /// What each producer stamped, beside tlog_in; null when the
         /// segments it came from predate the column (read back as 0).
         src_in: ?[]const i64,
-        /// SEG_FLAG_SERVER_TX_NS when every tx_ns came from the server clock.
-        clock_flag: u32,
+        /// SEG_FLAG_SERVER_TX_NS when every tx_ns came from the server clock,
+        /// SEG_FLAG_ROLLED_UP when the telemetry in tlog_in is rolled up.
+        origin_flags: u32,
         arena: []const u8,
         dict: []const fmt.DictSlot,
         min_tx_ns: i64,
@@ -1224,7 +1226,7 @@ pub const StoreWriter = struct {
         hdr.avet_fence_count = @intCast(avet_fence_count);
         hdr.zone_count = zone_count;
         hdr.src_off = src_off;
-        hdr.flags = fmt.SEG_FLAG_PRODUCER_NS_V2 | clock_flag | (if (self.cfg.sort_tlog_at_seal) fmt.SEG_FLAG_TLOG_TIME_SORTED else 0);
+        hdr.flags = fmt.SEG_FLAG_PRODUCER_NS_V2 | origin_flags | (if (self.cfg.sort_tlog_at_seal) fmt.SEG_FLAG_TLOG_TIME_SORTED else 0);
         hdr.file_crc32 = file_crc.final();
         hdr.bloom = bloom;
         hdr.zones = zones;
@@ -1427,7 +1429,7 @@ pub const StoreWriter = struct {
                 const new_id = next_seg_id;
                 next_seg_id += 1;
                 const shdr0: *const fmt.SegmentHeader = @ptrCast(base);
-                try self.writeSealedFile(new_id, kept.items, kept_src.items, shdr0.flags & fmt.SEG_FLAG_SERVER_TX_NS, new_arena.items, new_dict, min_ns, max_ns, min_seq, max_seq);
+                try self.writeSealedFile(new_id, kept.items, kept_src.items, shdr0.flags & (fmt.SEG_FLAG_SERVER_TX_NS | fmt.SEG_FLAG_ROLLED_UP), new_arena.items, new_dict, min_ns, max_ns, min_seq, max_seq);
                 new_written.appendAssumeCapacity(new_id);
                 new_segs[new_seg_count] = .{
                     .seg_id = new_id,
@@ -1502,9 +1504,36 @@ pub const StoreWriter = struct {
     /// MAX_MANIFEST_SEGS; with both tiers a store keeps at most 24 + 31
     /// entries for this month plus one per month before it, so 384 entries
     /// hold 27 years before makeRoomInManifest has to merge further.
+    /// Segments older than rollup.warm_after_ns also lose the telemetry
+    /// samples rollup.zig does not keep; days go warm one by one before their
+    /// month merges, so a month of raw samples is never held at once.
     /// Returns how many manifest entries it freed.
     pub fn compactFinishedDays(self: *StoreWriter, now_ns: i64) StoreError!usize {
-        return try self.rollUp(.day, now_ns) + try self.rollUp(.month, now_ns);
+        const freed = try self.rollUp(.day, now_ns);
+        try self.thinWarmSegments(now_ns);
+        return freed + try self.rollUp(.month, now_ns);
+    }
+
+    /// A day merges as soon as it ends, before it is warm, so warm segments
+    /// need a rewrite of their own.
+    fn thinWarmSegments(self: *StoreWriter, now_ns: i64) StoreError!void {
+        for (0..self.manifest.seg_count) |i| {
+            const entry = self.manifest.segments[i];
+            if (!rollup.isWarm(entry.max_tx_ns, now_ns)) continue;
+            if (try self.sealedFlags(entry.seg_id) & fmt.SEG_FLAG_ROLLED_UP != 0) continue;
+            try self.mergeSegments(i, i + 1, now_ns);
+        }
+    }
+
+    /// Reads a sealed segment's flags without mapping the file.
+    fn sealedFlags(self: *StoreWriter, seg_id: u64) StoreError!u32 {
+        var pbuf: [sys.max_path_bytes]u8 = undefined;
+        const path = try formatSegPath(&pbuf, self.dir, seg_id, "sealed");
+        const fd = self.fs.open(path, .read) catch |e| return ioErr(e, error.OpenFailed);
+        defer self.fs.close(fd);
+        var buf: [4]u8 = undefined;
+        const n = self.fs.pread(fd, &buf, @offsetOf(fmt.SegmentHeader, "flags")) catch |e| return ioErr(e, error.OpenFailed);
+        return if (n == buf.len) std.mem.readInt(u32, &buf, .little) else error.CorruptSegment;
     }
 
     pub const Tier = enum { day, month };
@@ -1534,7 +1563,7 @@ pub const StoreWriter = struct {
                 tierKey(tier, self.manifest.segments[end].max_tx_ns) == day) : (end += 1)
             {}
             if (day < current and end - start >= 2) {
-                try self.mergeSegments(start, end);
+                try self.mergeSegments(start, end, now_ns);
                 freed += end - start - 1;
                 start += 1;
             } else {
@@ -1550,7 +1579,8 @@ pub const StoreWriter = struct {
     /// adjacent pair spanning the fewest tx_seqs, so repeated calls stay
     /// balanced instead of rewriting one ever-growing segment.
     fn makeRoomInManifest(self: *StoreWriter) StoreError!void {
-        if (try self.compactFinishedDays(self.fs.nowNs()) > 0) return;
+        const now_ns = self.fs.nowNs();
+        if (try self.compactFinishedDays(now_ns) > 0) return;
         const segs = self.manifest.segments[0..self.manifest.seg_count];
         if (segs.len < 2) return error.TooManySegments;
         var best: usize = 0;
@@ -1562,16 +1592,17 @@ pub const StoreWriter = struct {
                 best = i;
             }
         }
-        try self.mergeSegments(best, best + 2);
+        try self.mergeSegments(best, best + 2, now_ns);
     }
 
     /// Replaces manifest entries [start, end) with one sealed segment holding
-    /// all their datoms. Dict ids are per segment, so attr ids and interned
+    /// all their datoms, less the telemetry a roll-up drops when all of them
+    /// are warm at `now_ns`. Dict ids are per segment, so attr ids and interned
     /// keyword values are remapped onto a merged dict, and leaf/blob bytes are
     /// copied into a fresh arena. writeSealedFile puts the T-log in time
     /// order, so merging also upgrades segments sealed before the time flag.
-    fn mergeSegments(self: *StoreWriter, start: usize, end: usize) StoreError!void {
-        std.debug.assert(end > start + 1 and end <= self.manifest.seg_count);
+    fn mergeSegments(self: *StoreWriter, start: usize, end: usize, now_ns: i64) StoreError!void {
+        std.debug.assert(end > start and end <= self.manifest.seg_count);
         const gpa = self.gpa;
 
         var tlog: std.ArrayListUnmanaged(fmt.Datom) = .empty;
@@ -1592,7 +1623,7 @@ pub const StoreWriter = struct {
 
         var src: std.ArrayListUnmanaged(i64) = .empty;
         defer src.deinit(gpa);
-        var clock_flag: u32 = fmt.SEG_FLAG_SERVER_TX_NS;
+        var origin_flags: u32 = fmt.SEG_FLAG_SERVER_TX_NS;
 
         var min_ns: i64 = std.math.maxInt(i64);
         var max_ns: i64 = std.math.minInt(i64);
@@ -1612,7 +1643,7 @@ pub const StoreWriter = struct {
             const s_tlog: []const fmt.Datom = @as([*]const fmt.Datom, @ptrCast(@alignCast(base + @as(usize, @intCast(shdr.tlog_off)))))[0..@intCast(shdr.datom_count)];
             const s_arena: []const u8 = (base + @as(usize, @intCast(shdr.arena_off)))[0..@intCast(shdr.arena_used)];
             const s_dict: []const fmt.DictSlot = @as([*]const fmt.DictSlot, @ptrCast(@alignCast(base + @as(usize, @intCast(shdr.dict_off)))))[0..shdr.dict_count];
-            clock_flag &= shdr.flags;
+            origin_flags &= shdr.flags;
             if (sealedSrc(shdr, base, len)) |s| {
                 src.appendSlice(gpa, s) catch return error.OutOfMemory;
             } else {
@@ -1668,8 +1699,15 @@ pub const StoreWriter = struct {
             max_seq = @max(max_seq, shdr.max_tx_seq);
         }
 
+        // The entry keeps the span and tx_seqs of all it stands for: pruning
+        // and roll-up tiers go by them, dropped samples or not.
+        if (rollup.isWarm(max_ns, now_ns)) {
+            try dropRolledUp(gpa, &tlog, &src, &arena, dict.items);
+            origin_flags |= fmt.SEG_FLAG_ROLLED_UP;
+        }
+
         const new_id = self.manifest.next_seg_id;
-        try self.writeSealedFile(new_id, tlog.items, src.items, clock_flag, arena.items, dict.items, min_ns, max_ns, min_seq, max_seq);
+        try self.writeSealedFile(new_id, tlog.items, src.items, origin_flags, arena.items, dict.items, min_ns, max_ns, min_seq, max_seq);
         var committed = false;
         errdefer if (!committed) {
             var ubuf: [sys.max_path_bytes]u8 = undefined;
@@ -1722,6 +1760,42 @@ fn appendAligned(gpa: std.mem.Allocator, arena: *std.ArrayListUnmanaged(u8), byt
     @memset(arena.items[old_len..off], 0);
     arena.appendSlice(gpa, bytes) catch return error.OutOfMemory;
     return off;
+}
+
+/// Removes the datoms rollup.select drops, with their producer times, and
+/// their bytes from the arena.
+fn dropRolledUp(
+    gpa: std.mem.Allocator,
+    tlog: *std.ArrayListUnmanaged(fmt.Datom),
+    src: *std.ArrayListUnmanaged(i64),
+    arena: *std.ArrayListUnmanaged(u8),
+    dict: []fmt.DictSlot,
+) StoreError!void {
+    const keep = gpa.alloc(bool, tlog.items.len) catch return error.OutOfMemory;
+    defer gpa.free(keep);
+    try rollup.select(gpa, tlog.items, arena.items, dict, keep);
+
+    var packed_arena: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer packed_arena.deinit(gpa);
+    for (dict) |*ds| {
+        const len = @as(usize, ds.ns_len) + ds.name_len;
+        ds.str_off = @intCast(try appendAligned(gpa, &packed_arena, arena.items[ds.str_off..][0..len]));
+    }
+    var n: usize = 0;
+    for (keep, 0..) |k, i| {
+        if (!k) continue;
+        var d = tlog.items[i];
+        if (d.val_kind == .snabb_leaf or d.val_kind == .flat_blob) {
+            d.val_raw = try appendAligned(gpa, &packed_arena, arena.items[@intCast(d.val_raw)..][0..d.val_len]);
+        }
+        tlog.items[n] = d;
+        src.items[n] = src.items[i];
+        n += 1;
+    }
+    tlog.shrinkRetainingCapacity(n);
+    src.shrinkRetainingCapacity(n);
+    arena.deinit(gpa);
+    arena.* = packed_arena;
 }
 
 const TimedDatom = struct {
