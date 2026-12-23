@@ -12,8 +12,9 @@ const std = @import("std");
 //   sim    deterministic simulation substrate (clock, PRNG, transport, trace,
 //          double-run determinism gate, ddmin shrinker); routes sys with -Dsim=true
 //
-//   runtime_ctx  live vs sandboxed system paths (/run, BPF fs, user runtime dir)
-//   malm_rt      the shared Malm runtime (malm emit-rt), for --rt malm_rt
+//   runtime_ctx   live vs sandboxed system paths (/run, BPF fs, user runtime dir)
+//   j313_handoff  non-blocking SCM_RIGHTS BPF map handoff client & server
+//   malm_rt       the shared Malm runtime (malm emit-rt), for --rt malm_rt
 //
 // and virke-guard, which fails a project that reaches into another
 // project's source or spells out a live system path (tools/guard.zig).
@@ -72,6 +73,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "facts", .root = "src/facts.zig", .deps = &.{"sys"}, .tests = &.{ "test/facts_dst_test.zig", "test/facts_memfd_test.zig" }, .test_deps = &.{"sim"} },
         // Explicit live vs sandboxed system paths (/run, BPF fs, the user runtime dir).
         .{ .name = "runtime_ctx", .root = "src/runtime_ctx.zig", .deps = &.{"sys"} },
+        // Non-blocking j313-schedd SCM_RIGHTS map handoff (Client and Server separated).
+        .{ .name = "j313_handoff", .root = "src/j313_handoff.zig", .deps = &.{"runtime_ctx"} },
         // malm emit-rt's output: the helpers Malm modules import with --rt malm_rt.
         .{ .name = "malm_rt", .root = "src/malm_rt.zig", .test_deps = &.{"sys"} },
     };
